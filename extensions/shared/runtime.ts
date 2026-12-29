@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 
 const REQUIRED_PACKAGES = [
-	"fermion-research",
+	"fermion-research[speech]",
 	"pokka-tts",
 	"sounddevice",
 	"num2words",
@@ -158,6 +158,20 @@ async function bootstrapVenv(onStatus?: (msg: string) => void): Promise<string> 
 			throw new Error(`uv venv failed: ${(mk.stderr || mk.stdout).trim()}`);
 		}
 		onStatus?.("omp-voice: installing Phonon STT & Pokka TTS packages with uv (first run)...");
+		if (process.platform === "linux") {
+			const torchInst = await runCommand("uv", [
+				"pip",
+				"install",
+				"--python",
+				venvPy,
+				"--index-url",
+				"https://download.pytorch.org/whl/cpu",
+				"torch>=2.5",
+			]);
+			if (torchInst.code !== 0) {
+				throw new Error(`uv pip install torch (cpu) failed: ${(torchInst.stderr || torchInst.stdout).trim()}`);
+			}
+		}
 		const inst = await runCommand("uv", ["pip", "install", "--python", venvPy, ...REQUIRED_PACKAGES]);
 		if (inst.code !== 0) {
 			throw new Error(`uv pip install failed: ${(inst.stderr || inst.stdout).trim()}`);
@@ -183,6 +197,19 @@ async function bootstrapVenv(onStatus?: (msg: string) => void): Promise<string> 
 		throw new Error(`python -m venv failed: ${(mk.stderr || mk.stdout).trim()}`);
 	}
 	onStatus?.("omp-voice: installing Phonon STT & Pokka TTS packages via pip (first run)...");
+	if (process.platform === "linux") {
+		const torchInst = await runCommand(venvPy, [
+			"-m",
+			"pip",
+			"install",
+			"--index-url",
+			"https://download.pytorch.org/whl/cpu",
+			"torch>=2.5",
+		]);
+		if (torchInst.code !== 0) {
+			throw new Error(`pip install torch (cpu) failed: ${(torchInst.stderr || torchInst.stdout).trim()}`);
+		}
+	}
 	const inst = await runCommand(venvPy, ["-m", "pip", "install", "--upgrade", ...REQUIRED_PACKAGES]);
 	if (inst.code !== 0) {
 		throw new Error(`pip install failed: ${(inst.stderr || inst.stdout).trim()}`);

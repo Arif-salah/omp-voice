@@ -403,12 +403,16 @@ class SttWorker:
                     "ancestors": self.ancestor_chain,
                 }
             )
-        except Exception as exc:
+        except KeyboardInterrupt:
+            raise
+        except BaseException as exc:
             with self._model_lock:
                 self.model_error = f"{type(exc).__name__}: {exc}"
+            emit({"event": "error", "message": f"Failed to load {self.model_name}: {self.model_error}"})
+        finally:
+            with self._model_lock:
                 self._loading = False
                 self.model_ready.set()
-            emit({"event": "error", "message": f"Failed to load {self.model_name}: {self.model_error}"})
 
     def _transcribe_thread(self) -> None:
         while not self._stop_event.is_set():
@@ -425,7 +429,8 @@ class SttWorker:
             with self._model_lock:
                 speech = self.speech
             if speech is None:
-                emit({"event": "error", "message": self.model_error or "STT model is not loaded"})
+                if not self.model_error:
+                    emit({"event": "error", "message": "STT model is not loaded"})
                 emit({"event": "idle"})
                 continue
 
