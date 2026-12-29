@@ -12,7 +12,13 @@ import {
 	getTtsConfigPath,
 	resolveExistingPython,
 } from "../shared/runtime.ts";
-import { setVoiceBarIcon } from "../shared/voice-bar.ts";
+import {
+	getVoiceBarStyle,
+	setTtsBarState,
+	setVoiceBarStyle,
+	type TtsPhase,
+	type VoiceBarStyle,
+} from "../shared/voice-bar.ts";
 
 interface ExtensionUI {
 	notify(message: string, level?: "info" | "warning" | "error"): void;
@@ -379,6 +385,8 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 	let worker: ChildProcessWithoutNullStreams | null = null;
 	let startingPromise: Promise<void> | null = null;
 	let workerReady = false;
+	let isInstalling = false;
+	let hasError = false;
 	let isSpeaking = false;
 	let isSummarizing = false;
 	let shuttingDown = false;
@@ -397,10 +405,6 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 			return path.basename(config.voice.slice("custom:".length)).replace(/\.(safetensors|npy)$/i, "");
 		}
 		return config.voice || "auto";
-	};
-
-	const setStatus = (icon: string | undefined): void => {
-		setVoiceBarIcon(activeCtx, "tts", icon);
 	};
 
 	const notify = (message: string, level: "info" | "warning" | "error" = "info"): void => {
@@ -432,23 +436,15 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 	};
 
 	const refreshStatus = (): void => {
-		if (isSummarizing) {
-			setStatus("💬");
-			return;
-		}
-		if (isSpeaking) {
-			setStatus("🔊");
-			return;
-		}
-		if ((worker || startingPromise) && !workerReady) {
-			setStatus("🔈…");
-			return;
-		}
-		if (!config.autoSpeak) {
-			setStatus("🔇");
-			return;
-		}
-		setStatus(workerReady ? "🔉" : "🔈");
+		let phase: TtsPhase;
+		if (isSummarizing) phase = "summarizing";
+		else if (isSpeaking) phase = "speaking";
+		else if (isInstalling) phase = "installing";
+		else if ((worker || startingPromise) && !workerReady) phase = "loading";
+		else if (hasError) phase = "error";
+		else if (!config.autoSpeak) phase = "off";
+		else phase = workerReady ? "warm" : "standby";
+		setTtsBarState(activeCtx, { phase, voice: shortVoiceLabel(), lang: config.lang });
 	};
 
 	const sendCmd = (payload: Record<string, unknown>, autoSpawn = false): boolean => {
@@ -702,6 +698,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 				break;
 			case "ready":
 				workerReady = true;
+				hasError = false;
 				if (Array.isArray(msg.voices)) voices = msg.voices as VoiceMeta[];
 				if (Array.isArray(msg.customPresets)) customPresets = msg.customPresets as CustomPreset[];
 				if (typeof msg.loadSeconds === "number") loadSeconds = msg.loadSeconds;
@@ -719,6 +716,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 				break;
 			case "speaking":
 				isSpeaking = true;
+				hasError = false;
 				clearIdleTimer();
 				refreshStatus();
 				break;
@@ -748,6 +746,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 					`EN number pre-normalizer: ${config.enPrenorm ? "ON" : "OFF"} | Skip code blocks: ${config.skipCodeBlocks ? "ON" : "OFF"} | Skip URLs: ${config.skipUrls ? "ON" : "OFF"}`,
 					`Smart voice summary: ${config.smartSummary ? `ON (>${config.summarizeThreshold} chars / tables / code)` : "OFF"} | Summary mode: ${config.summaryMode === "prefix" ? "prefix (same-slot KV)" : "standalone"} | Mid-turn: ${config.speakIntermediate ? "ON" : "OFF"}`,
 					`Read key (Alt+K): ${config.readKeyMode} | Stop key: Alt+X`,
+					`Status bar: ${getVoiceBarStyle()} (/tts bar hints|icons|detail)`,
 					`Temp: ${config.temp} | Pause: ${config.pauseSeconds}s | Max chars: ${config.maxChars === 0 ? "unlimited" : config.maxChars}`,
 				];
 				if (stats && typeof stats.durationSeconds === "number") {
@@ -758,6 +757,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 			}
 			case "error":
 				isSpeaking = false;
+				hasError = true;
 				notify(`Pokka TTS: ${String(msg.message ?? "unknown error")}`, "error");
 				refreshStatus();
 				break;
@@ -770,22 +770,27 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 		if (startingPromise) return startingPromise;
 
 		startingPromise = (async () => {
+			hasError = false;
 			if (!fs.existsSync(WORKER_PATH)) {
 				notify(`Pokka TTS worker not found: ${WORKER_PATH}`, "error");
-				setStatus("⚠️🔈");
+				hasError = true;
+				refreshStatus();
 				return;
 			}
 
 			let pythonPath = resolveExistingPython(config.pythonPath);
 			if (!pythonPath) {
-				setStatus("🔈↓");
+				isInstalling = true;
 				refreshStatus();
 				try {
 					pythonPath = await ensurePythonRuntime(config.pythonPath, (msg) => notify(msg, "info"));
 				} catch (err) {
-					setStatus("⚠️🔈");
+					hasError = true;
+					refreshStatus();
 					notify(`Pokka TTS setup failed: ${err instanceof Error ? err.message : String(err)}`, "error");
 					return;
+				} finally {
+					isInstalling = false;
 				}
 			}
 
@@ -831,7 +836,8 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 					workerReady = false;
 					isSpeaking = false;
 					if (!shuttingDown && code !== 0) {
-						setStatus("⚠️🔈");
+						hasError = true;
+						refreshStatus();
 						const detail = stderrTail.trim() ? `\n${stderrTail.trim()}` : "";
 						notify(`Pokka TTS worker exited (code ${code}). Run /tts restart.${detail}`, "warning");
 					}
@@ -944,6 +950,29 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 		notify(`Variety set to ${config.variety || "default"}.`, "info");
 	};
 
+	const pickBarStyle = async (ctx: ExtensionContext): Promise<void> => {
+		const current = getVoiceBarStyle();
+		const styles: Array<{ code: VoiceBarStyle; label: string }> = [
+			{ code: "hints", label: "Contextual keycaps (🎙 LCtrl+LAlt · 🔈 Alt+K)" },
+			{ code: "icons", label: "Minimal icons (🎙  🔈)" },
+			{ code: "detail", label: "Voice & language (🎙 LCtrl+LAlt │ 🔈 voice (lang) · Alt+K)" },
+		];
+		if (typeof ctx.ui.select !== "function") {
+			const order: VoiceBarStyle[] = ["hints", "icons", "detail"];
+			const next = order[(order.indexOf(current) + 1) % order.length];
+			setVoiceBarStyle(ctx, next);
+			notify(`Status bar style set to ${next}.`, "info");
+			return;
+		}
+		const options = styles.map((s) => `${s.code} — ${s.label}${s.code === current ? " [active]" : ""}`);
+		const chosen = await ctx.ui.select("Select Status Bar Style:", options);
+		if (!chosen) return;
+		const code = chosen.split(" — ")[0].trim() as VoiceBarStyle;
+		if (code !== "hints" && code !== "icons" && code !== "detail") return;
+		setVoiceBarStyle(ctx, code);
+		notify(`Status bar style set to ${code}.`, "info");
+	};
+
 	const openQuickMenu = async (ctx: ExtensionContext): Promise<void> => {
 		if (typeof ctx.ui.select !== "function") {
 			sendCmd({ cmd: "status" });
@@ -963,6 +992,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 			`Toggle Smart Voice Summary (currently ${config.smartSummary ? `ON · >${config.summarizeThreshold}ch` : "OFF"})`,
 			`Toggle Summary Mode (currently ${config.summaryMode === "prefix" ? "PREFIX same-slot KV" : "STANDALONE"})`,
 			`Toggle Alt+K Read Key Mode (currently ${config.readKeyMode === "summary" ? "SUMMARY" : "FULL verbatim"})`,
+			`Status Bar Style (currently ${getVoiceBarStyle()})`,
 			`Speak Last Reply`,
 			`Speak Full Last Reply (no summary)`,
 			`Stop Speaking`,
@@ -1046,6 +1076,8 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 					: "Alt+K now reads the full last message verbatim (including code/tables).",
 				"info",
 			);
+		} else if (choice.startsWith("Status Bar Style")) {
+			await pickBarStyle(ctx);
 		} else if (choice.startsWith("Speak Full Last")) {
 			if (!lastReplyText) notify("No assistant reply recorded yet in this session.", "warning");
 			else speakFullVerbatim(lastReplyText);
@@ -1167,7 +1199,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("tts", {
-		description: "Control local Pokka 1.0 (Full/Mini) TTS (/tts | model | lang | voice | on | off | stop | last | full | say | status)",
+		description: "Control local Pokka 1.0 (Full/Mini) TTS (/tts | model | lang | voice | bar | on | off | stop | last | full | say | status)",
 		handler: async (rawArgs, ctx) => {
 			activeCtx = ctx;
 			const trimmed = rawArgs.trim();
@@ -1443,6 +1475,20 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 				notify("Unloaded Pokka TTS from RAM.", "info");
 				return;
 			}
+			if (sub === "bar") {
+				if (!rest) {
+					await pickBarStyle(ctx);
+					return;
+				}
+				const arg = rest.toLowerCase();
+				if (arg !== "hints" && arg !== "icons" && arg !== "detail") {
+					notify(`Current status bar style: ${getVoiceBarStyle()}. Usage: /tts bar hints | icons | detail`, "warning");
+					return;
+				}
+				setVoiceBarStyle(ctx, arg);
+				notify(`Status bar style set to ${arg}.`, "info");
+				return;
+			}
 			if (sub === "status") {
 				if (!worker || !sendCmd({ cmd: "status" })) {
 					notify(
@@ -1452,6 +1498,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 							`Language: ${config.lang}${config.variety ? ` (${config.variety})` : ""} | Voice: ${shortVoiceLabel()}`,
 							`Smart summary: ${config.smartSummary ? `ON (>${config.summarizeThreshold}ch)` : "OFF"} | Summary mode: ${config.summaryMode === "prefix" ? "prefix (same-slot KV)" : "standalone"} | Mid-turn: ${config.speakIntermediate ? "ON" : "OFF"}`,
 							`Shortcuts: Alt+K (read last: ${config.readKeyMode}) | Alt+X (stop)`,
+							`Status bar: ${getVoiceBarStyle()} (/tts bar hints|icons|detail)`,
 						].join("\n"),
 						"info",
 					);
@@ -1478,6 +1525,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 					"  /tts last | full | say <t>",
 					"  /tts summary [on|off] | sumstyle [prefix|standalone] | threshold <N>",
 					"  /tts keymode [full|summary] | prenorm | code | urls | split | mid",
+					"  /tts bar [hints|icons|detail] — Single-line status bar style",
 					"  /tts temp | pause | maxchars | idle | unload | status | restart",
 				].join("\n"),
 				"info",

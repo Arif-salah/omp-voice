@@ -48,6 +48,10 @@ export function getTtsConfigPath(): string {
 	return path.join(getCacheDir(), "tts-config.json");
 }
 
+export function getUiConfigPath(): string {
+	return path.join(getCacheDir(), "ui-config.json");
+}
+
 export function ensureCacheDirs(): void {
 	for (const dir of [getCacheDir(), getModelsDir(), getVoicesDir(), getHfCacheDir()]) {
 		fs.mkdirSync(dir, { recursive: true });

@@ -11,7 +11,13 @@ import {
 	getSttConfigPath,
 	resolveExistingPython,
 } from "../shared/runtime.ts";
-import { setVoiceBarIcon } from "../shared/voice-bar.ts";
+import {
+	getVoiceBarStyle,
+	setSttBarState,
+	setVoiceBarStyle,
+	type SttPhase,
+	type VoiceBarStyle,
+} from "../shared/voice-bar.ts";
 
 interface ExtensionUI {
 	notify(message: string, level?: "info" | "warning" | "error"): void;
@@ -108,9 +114,12 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 	let detachTerminalInput: (() => void) | null = null;
 	let shuttingDown = false;
 	const isWindows = process.platform === "win32";
+	const triggerLabel = isWindows ? "LCtrl+LAlt" : "Alt+V";
+	let phase: SttPhase = "idle";
 
-	const setStatus = (icon: string | undefined): void => {
-		setVoiceBarIcon(activeCtx, "stt", icon);
+	const setPhase = (next: SttPhase): void => {
+		phase = next;
+		setSttBarState(activeCtx, { phase, trigger: triggerLabel, mode: config.mode });
 	};
 
 	const notify = (message: string, level: "info" | "warning" | "error" = "info"): void => {
@@ -201,21 +210,21 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 			case "empty":
 			case "cancelled":
 			case "idle":
-				setStatus("🎙");
+				setPhase("idle");
 				break;
 			case "loading":
-				setStatus("🎙…");
+				setPhase("loading");
 				break;
 			case "recording":
-				setStatus("🔴🎙");
+				setPhase("recording");
 				break;
 			case "transcribing":
-				setStatus("⏳🎙");
+				setPhase("transcribing");
 				break;
 			case "transcript": {
 				const text = typeof msg.text === "string" ? msg.text : "";
 				if (text) pasteIntoEditor(text);
-				setStatus("🎙");
+				setPhase("idle");
 				break;
 			}
 			case "config":
@@ -224,7 +233,7 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 				if (msg.device === null || typeof msg.device === "number") config.device = msg.device as number | null;
 				if (Array.isArray(msg.hotwords)) config.hotwords = msg.hotwords.map(String);
 				saveConfig(config);
-				setStatus("🎙");
+				setPhase("idle");
 				break;
 			case "devices": {
 				const devs = Array.isArray(msg.devices) ? (msg.devices as Array<Record<string, unknown>>) : [];
@@ -258,7 +267,7 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 			}
 			case "error":
 				notify(`Phonon STT: ${String(msg.message ?? "unknown error")}`, "error");
-				setStatus("⚠️🎙");
+				setPhase("error");
 				break;
 		}
 	};
@@ -271,17 +280,17 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 		startingPromise = (async () => {
 			if (!fs.existsSync(WORKER_PATH)) {
 				notify(`Phonon STT worker not found: ${WORKER_PATH}`, "error");
-				setStatus("⚠️🎙");
+				setPhase("error");
 				return;
 			}
 
 			let pythonPath = resolveExistingPython(config.pythonPath);
 			if (!pythonPath) {
-				setStatus("🎙↓");
+				setPhase("installing");
 				try {
 					pythonPath = await ensurePythonRuntime(config.pythonPath, (msg) => notify(msg, "info"));
 				} catch (err) {
-					setStatus("⚠️🎙");
+					setPhase("error");
 					notify(`Phonon STT setup failed: ${err instanceof Error ? err.message : String(err)}`, "error");
 					return;
 				}
@@ -305,7 +314,7 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 			if (!isWindows) args.push("--no-hook");
 			if (config.hotwords.length > 0) args.push("--hotwords", config.hotwords.join(","));
 
-			setStatus("🎙");
+			setPhase("idle");
 			const proc = spawn(pythonPath, args, {
 				stdio: ["pipe", "pipe", "pipe"],
 				windowsHide: true,
@@ -340,7 +349,7 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 				if (worker === proc) {
 					worker = null;
 					if (!shuttingDown && code !== 0) {
-						setStatus("⚠️🎙");
+						setPhase("error");
 						const detail = stderrTail.trim() ? `\n${stderrTail.trim()}` : "";
 						notify(`Phonon STT worker exited (code ${code}). Run /stt restart.${detail}`, "warning");
 					}
@@ -350,7 +359,7 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 			proc.on("error", (err) => {
 				if (worker === proc) {
 					worker = null;
-					setStatus("⚠️🎙");
+					setPhase("error");
 					notify(`Failed to start Phonon STT worker: ${err.message}`, "error");
 				}
 			});
@@ -372,7 +381,7 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 		activeCtx = ctx;
 		if (!ctx.hasUI) return;
 		bindTerminalFocusListener(ctx);
-		setStatus("🎙");
+		setPhase("idle");
 		// On Windows, start the lightweight 0%-CPU LCtrl+LAlt hook only if the venv already exists;
 		// on fresh machines, wait for the first /stt command so startup stays instant.
 		if (isWindows && !worker && resolveExistingPython(config.pythonPath)) {
@@ -384,7 +393,7 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 		activeCtx = ctx;
 		if (!ctx.hasUI) return;
 		bindTerminalFocusListener(ctx);
-		setStatus("🎙");
+		setPhase(phase);
 	});
 
 	pi.on("session_shutdown", () => {
@@ -411,7 +420,7 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 	}
 
 	pi.registerCommand("stt", {
-		description: "Control local Phonon-2.5 speech-to-text (/stt status|mode|mic|hotwords|focus|idle|unload|restart)",
+		description: "Control local Phonon-2.5 speech-to-text (/stt status|mode|bar|mic|hotwords|focus|idle|unload|restart)",
 		handler: async (rawArgs, ctx) => {
 			activeCtx = ctx;
 			const parts = rawArgs.trim().split(/\s+/).filter(Boolean);
@@ -446,6 +455,7 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 				}
 				config.mode = target;
 				saveConfig(config);
+				setPhase(phase);
 				sendCmd({ cmd: "set_mode", mode: target });
 				notify(
 					target === "hold"
@@ -453,6 +463,23 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 						: "STT mode set to TOGGLE (tap LCtrl+LAlt to start, tap again to paste).",
 					"info",
 				);
+				return;
+			}
+			if (sub === "bar") {
+				const arg = (parts[1] || "").toLowerCase();
+				const order: VoiceBarStyle[] = ["hints", "icons", "detail"];
+				let target: VoiceBarStyle;
+				if (!arg) {
+					const idx = order.indexOf(getVoiceBarStyle());
+					target = order[(idx + 1) % order.length];
+				} else if (arg === "hints" || arg === "icons" || arg === "detail") {
+					target = arg;
+				} else {
+					notify(`Current status bar style: ${getVoiceBarStyle()}. Usage: /stt bar hints | icons | detail`, "warning");
+					return;
+				}
+				setVoiceBarStyle(ctx, target);
+				notify(`Status bar style set to ${target}.`, "info");
 				return;
 			}
 			if (sub === "mic") {
@@ -542,7 +569,7 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 			}
 
 			notify(
-				"Usage:\n  /stt status\n  /stt mode hold | toggle\n  /stt mic [id|default]\n  /stt hotwords <w1, w2> | clear\n  /stt focus on | off\n  /stt idle <seconds|0>\n  /stt unload\n  /stt start | stop | restart",
+				"Usage:\n  /stt status\n  /stt mode hold | toggle\n  /stt bar hints | icons | detail\n  /stt mic [id|default]\n  /stt hotwords <w1, w2> | clear\n  /stt focus on | off\n  /stt idle <seconds|0>\n  /stt unload\n  /stt start | stop | restart",
 				"info",
 			);
 		},

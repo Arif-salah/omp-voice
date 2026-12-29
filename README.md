@@ -5,7 +5,7 @@ Local CPU **Speech-to-Text** (`Phonon-2.5 English`) and **Text-to-Speech** (`Pok
 - **100% local CPU** — zero GPU usage, zero API keys, zero cloud calls.
 - **Zero-config first run** — automatically creates an isolated Python 3.12+ virtualenv in `~/.omp/agent/cache/omp-voice/venv` (via `uv` if available, else `python -m venv`) and downloads models on first use.
 - **Resource-friendly** — lazy-loads models only on first use and auto-unloads after 3 minutes idle.
-- **Single-line icon bar** — shared compact status icons (`🎙  🔈`) instead of stacked text lines.
+- **Single-line contextual status bar** — shows keycaps inline (`🎙 LCtrl+LAlt  ·  🔈 Alt+K` by default, swapping to `🔴🎙 release` / `🔊 Alt+X stop` while active). Switch between `hints`, `icons`, and `detail` styles via `/tts bar` or `/stt bar`.
 
 ## Install
 
@@ -42,6 +42,7 @@ Either:
 | :--- | :--- |
 | `/stt status` | Show model, runtime, mic, hook state, and focus tracking |
 | `/stt mode hold \| toggle` | Switch between hold-to-talk and tap-to-toggle |
+| `/stt bar [hints \| icons \| detail]` | Switch the single-line status bar style (`hints` default, `icons`, or `detail`) |
 | `/stt mic [id \| default]` | List microphones or select an input device |
 | `/stt hotwords <w1, w2> \| clear` | Boost up to 25 custom terms/names |
 | `/stt focus on \| off` | Only trigger `LCtrl+LAlt` when the terminal is focused (default: `on`) |
@@ -62,6 +63,7 @@ Either:
 | `/tts last` / `/tts full` | Speak the last reply (smart summary or verbatim) |
 | `/tts say <text>` | Speak arbitrary text |
 | `/tts keymode [full \| summary]` | Set what `Alt+K` does |
+| `/tts bar [hints \| icons \| detail]` | Switch the single-line status bar style (`hints` default, `icons`, or `detail`) |
 | `/tts summary [on \| off]` | Toggle smart voice summarization for long/table/code replies |
 | `/tts sumstyle [prefix \| standalone]` | `prefix` reuses your hot KV cache slot; `standalone` uses a tiny separate call |
 | `/tts threshold <chars>` | Character length trigger for smart summary (default: `900`) |
@@ -80,7 +82,7 @@ All runtime files and user data live in `~/.omp/agent/cache/omp-voice/` (overrid
 - `models/pokka-q8/` & `models/pokka-mini-q8/` — optional local offline bundles
 - `hf_cache/` — Hugging Face download cache (auto-populated on first use)
 - `voices/` — saved zero-shot cloned voice presets (`.safetensors`, ~8–13 KB each)
-- `stt-config.json` / `tts-config.json` — persisted settings
+- `stt-config.json` / `tts-config.json` / `ui-config.json` — persisted settings
 
 Phonon-2.5 English (~158 MB) is cached by `fermion-research` in `~/.cache/fermion/speech/`.
 
