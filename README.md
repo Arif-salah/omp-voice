@@ -1,0 +1,91 @@
+# omp-voice
+
+Local CPU **Speech-to-Text** (`Phonon-2.5 English`) and **Text-to-Speech** (`Pokka 1.0 Full / Mini` with zero-shot voice cloning) plugin for [`omp`](https://github.com/can1357/oh-my-pi).
+
+- **100% local CPU** — zero GPU usage, zero API keys, zero cloud calls.
+- **Zero-config first run** — automatically creates an isolated Python 3.12+ virtualenv in `~/.omp/agent/cache/omp-voice/venv` (via `uv` if available, else `python -m venv`) and downloads models on first use.
+- **Resource-friendly** — lazy-loads models only on first use and auto-unloads after 3 minutes idle.
+- **Single-line icon bar** — shared compact status icons (`🎙  🔈`) instead of stacked text lines.
+
+## Install
+
+```bash
+omp plugin install github:<your-username>/omp-voice
+```
+
+Or link a local clone for development:
+
+```bash
+omp plugin link /path/to/omp-voice
+```
+
+### Prerequisites
+
+Either:
+- **[`uv`](https://docs.astral.sh/uv/)** *(recommended — auto-downloads Python 3.12 if missing)*, or
+- **Python 3.12+** installed on your system.
+
+## Hotkeys
+
+| Shortcut | Action |
+| :--- | :--- |
+| **`LCtrl + LAlt`** *(Windows)* | Hold to speak, release to transcribe & paste into prompt box (cancel automatically if you press a third key). Toggle mode available via `/stt mode toggle`. |
+| **`Alt + V`** *(macOS/Linux fallback)* | Tap to toggle STT recording on/off. |
+| **`Alt + K`** | Read the last assistant message (verbatim or smart summary, set by `/tts keymode`). |
+| **`Alt + X`** | Stop TTS playback immediately (also stops automatically when you send a new prompt). |
+
+## Commands
+
+### STT (`/stt`)
+
+| Command | Description |
+| :--- | :--- |
+| `/stt status` | Show model, runtime, mic, hook state, and focus tracking |
+| `/stt mode hold \| toggle` | Switch between hold-to-talk and tap-to-toggle |
+| `/stt mic [id \| default]` | List microphones or select an input device |
+| `/stt hotwords <w1, w2> \| clear` | Boost up to 25 custom terms/names |
+| `/stt focus on \| off` | Only trigger `LCtrl+LAlt` when the terminal is focused (default: `on`) |
+| `/stt idle <seconds \| 0>` | Auto-unload timeout in seconds (default: `180`, `0` = never) |
+| `/stt unload` | Free the STT model from RAM immediately (keeps hook active) |
+| `/stt restart` | Restart the STT background worker |
+
+### TTS (`/tts`)
+
+| Command | Description |
+| :--- | :--- |
+| `/tts` | Open interactive controls menu |
+| `/tts on \| off \| stop` | Toggle auto-speak or stop current playback |
+| `/tts model [full \| mini]` | Switch between **Full Pokka** (497 MB, 40 voices, 25 langs) and **Pokka Mini** (162 MB, 30 voices, 15 langs) |
+| `/tts lang [code]` | Pick language / accent (`en`, `ja`, `fr`, `de`, ... or `auto`) |
+| `/tts voice [id \| path.wav]` | Pick a built-in/cloned voice, or clone a `.wav`/`.mp3`/`.flac`/`.ogg` file |
+| `/tts variety [code]` | Pick dialect (`en-US`, `en-GB`, `en-AU`, `pt-BR`/`pt-PT`, `ar-*`) |
+| `/tts last` / `/tts full` | Speak the last reply (smart summary or verbatim) |
+| `/tts say <text>` | Speak arbitrary text |
+| `/tts keymode [full \| summary]` | Set what `Alt+K` does |
+| `/tts summary [on \| off]` | Toggle smart voice summarization for long/table/code replies |
+| `/tts sumstyle [prefix \| standalone]` | `prefix` reuses your hot KV cache slot; `standalone` uses a tiny separate call |
+| `/tts threshold <chars>` | Character length trigger for smart summary (default: `900`) |
+| `/tts prenorm [on \| off]` | English number/unit pre-normalizer for foreign-accent modes (e.g. `lang=ja` on English text) |
+| `/tts split [on \| off]` | Toggle continuous paragraph streaming (`off`, default) vs sentence chunking (`on`) |
+| `/tts mid [on \| off]` | Speak pre-tool assistant messages immediately |
+| `/tts code [on \| off]` / `/tts urls [on \| off]` | Skip fenced code blocks / URLs |
+| `/tts temp <0.05-1.0>` / `/tts pause <0.0-2.0>` / `/tts maxchars <N \| 0>` | Tune synthesis & pauses |
+| `/tts idle <seconds \| 0>` / `/tts unload` / `/tts status` / `/tts restart` | Lifecycle controls |
+
+## Models & Storage
+
+All runtime files and user data live in `~/.omp/agent/cache/omp-voice/` (override with `OMP_VOICE_CACHE_DIR`):
+
+- `venv/` — isolated Python 3.12+ environment
+- `models/pokka-q8/` & `models/pokka-mini-q8/` — optional local offline bundles
+- `hf_cache/` — Hugging Face download cache (auto-populated on first use)
+- `voices/` — saved zero-shot cloned voice presets (`.safetensors`, ~8–13 KB each)
+- `stt-config.json` / `tts-config.json` — persisted settings
+
+Phonon-2.5 English (~158 MB) is cached by `fermion-research` in `~/.cache/fermion/speech/`.
+
+## License
+
+Code is MIT licensed. Model weights follow their respective licenses:
+- Phonon-2.5 English (`fermionresearch/phonon`)
+- Pokka 1.0 Full & Mini (`bgub/pokka`, Apache-2.0)

@@ -1,0 +1,29 @@
+{
+  "name": "omp-voice",
+  "version": "0.1.0",
+  "description": "Local CPU Speech-to-Text (Phonon-2.5 English) and Text-to-Speech (Pokka 1.0 Full/Mini with voice cloning) extensions for omp",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "omp",
+    "oh-my-pi",
+    "pi-extension",
+    "voice",
+    "stt",
+    "tts",
+    "phonon",
+    "pokka",
+    "voice-cloning"
+  ],
+  "files": [
+    "extensions",
+    "README.md",
+    "LICENSE"
+  ],
+  "omp": {
+    "extensions": [
+      "./extensions/phonon-stt/index.ts",
+      "./extensions/pokka-tts/index.ts"
+    ]
+  }
+}
