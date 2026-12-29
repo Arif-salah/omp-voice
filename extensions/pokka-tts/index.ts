@@ -11,9 +11,14 @@ import {
 	getHfCacheDir,
 	getTtsConfigPath,
 	resolveExistingPython,
+	runModelPreload,
 } from "../shared/runtime.ts";
 import {
+	clearSetupBar,
 	getVoiceBarStyle,
+	notifySetupComplete,
+	setNeedsSetup,
+	setSetupBar,
 	setTtsBarState,
 	setVoiceBarStyle,
 	type TtsPhase,
@@ -696,9 +701,16 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 				workerReady = false;
 				refreshStatus();
 				break;
+			case "progress":
+				setSetupBar(activeCtx, {
+					percent: typeof msg.percent === "number" ? msg.percent : undefined,
+					detail: String(msg.detail ?? `Downloading Pokka (${config.variant})...`),
+				});
+				break;
 			case "ready":
 				workerReady = true;
 				hasError = false;
+				clearSetupBar(activeCtx);
 				if (Array.isArray(msg.voices)) voices = msg.voices as VoiceMeta[];
 				if (Array.isArray(msg.customPresets)) customPresets = msg.customPresets as CustomPreset[];
 				if (typeof msg.loadSeconds === "number") loadSeconds = msg.loadSeconds;
@@ -758,6 +770,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 			case "error":
 				isSpeaking = false;
 				hasError = true;
+				clearSetupBar(activeCtx);
 				notify(`Pokka TTS: ${String(msg.message ?? "unknown error")}`, "error");
 				refreshStatus();
 				break;
@@ -783,14 +796,18 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 				isInstalling = true;
 				refreshStatus();
 				try {
-					pythonPath = await ensurePythonRuntime(config.pythonPath, (msg) => notify(msg, "info"));
+					pythonPath = await ensurePythonRuntime(config.pythonPath, (p) => setSetupBar(activeCtx, p), 2);
+					setNeedsSetup(activeCtx, false);
+					notifySetupComplete();
 				} catch (err) {
 					hasError = true;
+					clearSetupBar(activeCtx);
 					refreshStatus();
 					notify(`Pokka TTS setup failed: ${err instanceof Error ? err.message : String(err)}`, "error");
 					return;
 				} finally {
 					isInstalling = false;
+					clearSetupBar(activeCtx);
 				}
 			}
 
@@ -1094,6 +1111,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 	pi.on("session_start", (_event, ctx) => {
 		activeCtx = ctx;
 		if (!ctx.hasUI) return;
+		if (!resolveExistingPython(config.pythonPath)) setNeedsSetup(ctx, true);
 		refreshStatus();
 	});
 
@@ -1170,6 +1188,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", () => {
 		shuttingDown = true;
+		clearSetupBar(activeCtx);
 		stopWorker();
 	});
 
@@ -1197,6 +1216,114 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 			},
 		});
 	}
+
+	let setupRunning = false;
+
+	const runInteractiveSetup = async (ctx: ExtensionContext, requestedModel?: string): Promise<void> => {
+		if (setupRunning) {
+			notify("omp-voice setup is already running — watch the progress bar below.", "info");
+			return;
+		}
+
+		let ttsChoice: "mini" | "pokka" | null = "mini";
+		const norm = (requestedModel || "").toLowerCase();
+		if (norm === "mini") {
+			ttsChoice = "mini";
+		} else if (norm === "full" || norm === "pokka") {
+			ttsChoice = "pokka";
+		} else if (norm === "none" || norm === "skip") {
+			ttsChoice = null;
+		} else if (typeof ctx.ui.select === "function") {
+			const options = [
+				"mini — Pokka Mini (162 MB · fast download, 30 voices) [recommended]",
+				"full — Full Pokka (497 MB · highest quality, 40 voices, 25 langs)",
+				"none — Runtime + Phonon STT only (download TTS model later)",
+			];
+			const chosen = await ctx.ui.select("omp-voice First-Time Setup — Choose TTS model:", options);
+			if (!chosen) return;
+			if (chosen.startsWith("full")) ttsChoice = "pokka";
+			else if (chosen.startsWith("none")) ttsChoice = null;
+			else ttsChoice = "mini";
+		}
+
+		setupRunning = true;
+		const hasVenv = Boolean(resolveExistingPython(config.pythonPath));
+		const modelSteps = 1 + (ttsChoice ? 1 : 0);
+		const totalSteps = (hasVenv ? 0 : 2) + modelSteps;
+		const triggerHint = process.platform === "win32" ? "LCtrl+LAlt" : "Alt+V";
+
+		try {
+			let pythonPath = resolveExistingPython(config.pythonPath);
+			if (!pythonPath) {
+				notify("Setting up omp-voice — watch the live progress bar in the status line.", "info");
+				pythonPath = await ensurePythonRuntime(
+					config.pythonPath,
+					(p) => setSetupBar(ctx, p),
+					totalSteps,
+				);
+				setNeedsSetup(ctx, false);
+			}
+
+			if (ttsChoice) {
+				config.variant = ttsChoice;
+				config.modelDir = undefined;
+				saveConfig(config);
+			}
+
+			await runModelPreload(
+				pythonPath,
+				{
+					stt: true,
+					ttsVariant: ttsChoice,
+					totalSteps,
+					startStep: hasVenv ? 1 : 3,
+				},
+				(p) => setSetupBar(ctx, p),
+			);
+
+			setNeedsSetup(ctx, false);
+			clearSetupBar(ctx);
+			notifySetupComplete();
+			refreshStatus();
+			notify(
+				`omp-voice setup complete! Hold ${triggerHint} to speak, press Alt+K to read, or run /tts for controls.`,
+				"info",
+			);
+		} catch (err) {
+			clearSetupBar(ctx);
+			refreshStatus();
+			notify(`omp-voice setup failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+		} finally {
+			setupRunning = false;
+			clearSetupBar(ctx);
+		}
+	};
+
+	pi.registerCommand("voice", {
+		description: "Setup and inspect omp-voice (/voice setup [mini|full|none] | status)",
+		handler: async (rawArgs, ctx) => {
+			activeCtx = ctx;
+			const parts = rawArgs.trim().split(/\s+/).filter(Boolean);
+			const sub = (parts[0] || "").toLowerCase();
+			const hasVenv = Boolean(resolveExistingPython(config.pythonPath));
+
+			if (sub === "setup" || (!sub && !hasVenv)) {
+				await runInteractiveSetup(ctx, parts[1]);
+				return;
+			}
+
+			const triggerHint = process.platform === "win32" ? "LCtrl+LAlt" : "Alt+V";
+			notify(
+				[
+					`omp-voice: ${hasVenv ? "ready" : "setup needed (run /voice setup)"}`,
+					`STT: Phonon-2.5 English (${triggerHint})`,
+					`TTS: ${variantLabel(config.variant)} · ${config.lang} · ${shortVoiceLabel()} (Alt+K read, Alt+X stop)`,
+					`Status bar: ${getVoiceBarStyle()} (/tts bar hints|icons|detail)`,
+				].join("\n"),
+				"info",
+			);
+		},
+	});
 
 	pi.registerCommand("tts", {
 		description: "Control local Pokka 1.0 (Full/Mini) TTS (/tts | model | lang | voice | bar | on | off | stop | last | full | say | status)",

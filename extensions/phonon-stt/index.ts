@@ -12,7 +12,11 @@ import {
 	resolveExistingPython,
 } from "../shared/runtime.ts";
 import {
+	clearSetupBar,
 	getVoiceBarStyle,
+	registerSetupCompleteHook,
+	setNeedsSetup,
+	setSetupBar,
 	setSttBarState,
 	setVoiceBarStyle,
 	type SttPhase,
@@ -207,10 +211,19 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 			case "standby":
 			case "unloaded":
 			case "ready":
+				clearSetupBar(activeCtx);
+				setPhase("idle");
+				break;
 			case "empty":
 			case "cancelled":
 			case "idle":
 				setPhase("idle");
+				break;
+			case "progress":
+				setSetupBar(activeCtx, {
+					percent: typeof msg.percent === "number" ? msg.percent : undefined,
+					detail: String(msg.detail ?? "Downloading Phonon-2.5..."),
+				});
 				break;
 			case "loading":
 				setPhase("loading");
@@ -266,6 +279,7 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 				break;
 			}
 			case "error":
+				clearSetupBar(activeCtx);
 				notify(`Phonon STT: ${String(msg.message ?? "unknown error")}`, "error");
 				setPhase("error");
 				break;
@@ -288,11 +302,15 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 			if (!pythonPath) {
 				setPhase("installing");
 				try {
-					pythonPath = await ensurePythonRuntime(config.pythonPath, (msg) => notify(msg, "info"));
+					pythonPath = await ensurePythonRuntime(config.pythonPath, (p) => setSetupBar(activeCtx, p), 2);
+					setNeedsSetup(activeCtx, false);
 				} catch (err) {
+					clearSetupBar(activeCtx);
 					setPhase("error");
 					notify(`Phonon STT setup failed: ${err instanceof Error ? err.message : String(err)}`, "error");
 					return;
+				} finally {
+					clearSetupBar(activeCtx);
 				}
 			}
 
@@ -381,10 +399,17 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 		activeCtx = ctx;
 		if (!ctx.hasUI) return;
 		bindTerminalFocusListener(ctx);
+		const hasPy = Boolean(resolveExistingPython(config.pythonPath));
+		setNeedsSetup(ctx, !hasPy);
 		setPhase("idle");
+		registerSetupCompleteHook(() => {
+			if (isWindows && !worker && !shuttingDown && resolveExistingPython(config.pythonPath)) {
+				void startWorker();
+			}
+		});
 		// On Windows, start the lightweight 0%-CPU LCtrl+LAlt hook only if the venv already exists;
-		// on fresh machines, wait for the first /stt command so startup stays instant.
-		if (isWindows && !worker && resolveExistingPython(config.pythonPath)) {
+		// on fresh machines, show "Setup needed · run /voice setup" so startup stays instant.
+		if (isWindows && !worker && hasPy) {
 			void startWorker();
 		}
 	});
@@ -398,6 +423,7 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 
 	pi.on("session_shutdown", () => {
 		shuttingDown = true;
+		clearSetupBar(activeCtx);
 		if (detachTerminalInput) {
 			try {
 				detachTerminalInput();

@@ -21,11 +21,29 @@ export interface TtsBarState {
 	lang: string;
 }
 
+export interface SetupBarState {
+	active: boolean;
+	step?: number;
+	totalSteps?: number;
+	percent?: number;
+	detail: string;
+	startedAt: number;
+}
+
 interface VoiceBarState {
 	style: VoiceBarStyle;
 	loaded: boolean;
 	stt?: SttBarState;
 	tts?: TtsBarState;
+	needsSetup?: boolean;
+	setup?: SetupBarState;
+	spinnerTick?: number;
+	spinnerTimer?: ReturnType<typeof setInterval> | null;
+	lastCtx?: StatusHostContext | null;
+}
+
+interface VoiceHooks {
+	onSetupComplete?: Array<() => void>;
 }
 
 export interface StatusHostUI {
@@ -38,6 +56,7 @@ export interface StatusHostContext {
 }
 
 const VALID_STYLES = new Set<VoiceBarStyle>(["hints", "icons", "detail"]);
+const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
 function getStore(): VoiceBarState {
 	const g = globalThis as typeof globalThis & { __ompVoiceBar?: VoiceBarState };
@@ -61,6 +80,12 @@ function getStore(): VoiceBarState {
 	return g.__ompVoiceBar;
 }
 
+function getHooks(): VoiceHooks {
+	const g = globalThis as typeof globalThis & { __ompVoiceHooks?: VoiceHooks };
+	if (!g.__ompVoiceHooks) g.__ompVoiceHooks = {};
+	return g.__ompVoiceHooks;
+}
+
 function saveBarStyle(style: VoiceBarStyle): void {
 	try {
 		ensureCacheDirs();
@@ -70,8 +95,55 @@ function saveBarStyle(style: VoiceBarStyle): void {
 	}
 }
 
-export function formatVoiceBar(state?: { style: VoiceBarStyle; stt?: SttBarState; tts?: TtsBarState }): string | undefined {
+function renderBar(percent: number | undefined, tick: number, width = 12): string {
+	if (typeof percent === "number" && Number.isFinite(percent)) {
+		const clamped = Math.max(0, Math.min(100, percent));
+		const filledCount = Math.round((clamped / 100) * width);
+		const filled = "█".repeat(filledCount);
+		const empty = "░".repeat(width - filledCount);
+		return `[${filled}${empty}] ${Math.round(clamped)}%`;
+	}
+	const block = 3;
+	const maxPos = Math.max(1, width - block);
+	const cycle = maxPos * 2;
+	const raw = tick % cycle;
+	const pos = raw <= maxPos ? raw : cycle - raw;
+	const chars = Array.from({ length: width }, (_, i) => (i >= pos && i < pos + block ? "█" : "░"));
+	return `[${chars.join("")}]`;
+}
+
+function formatElapsed(startedAt: number, now = Date.now()): string {
+	const totalSec = Math.max(0, Math.floor((now - startedAt) / 1000));
+	const mins = Math.floor(totalSec / 60);
+	const secs = String(totalSec % 60).padStart(2, "0");
+	return `${mins}:${secs}`;
+}
+
+export function formatVoiceBar(
+	state?: {
+		style: VoiceBarStyle;
+		stt?: SttBarState;
+		tts?: TtsBarState;
+		needsSetup?: boolean;
+		setup?: SetupBarState;
+	},
+	tick = 0,
+	now = Date.now(),
+): string | undefined {
 	const s = state ?? getStore();
+
+	if (s.setup?.active) {
+		const frame = SPINNER_FRAMES[tick % SPINNER_FRAMES.length];
+		const stepTag = s.setup.step && s.setup.totalSteps ? `[${s.setup.step}/${s.setup.totalSteps}] ` : "";
+		const bar = renderBar(s.setup.percent, tick);
+		const elapsed = formatElapsed(s.setup.startedAt, now);
+		return `${frame} Setup ${stepTag}${bar} · ${s.setup.detail} · ${elapsed}`;
+	}
+
+	if (s.needsSetup) {
+		return "🎙 Setup needed · run /voice setup";
+	}
+
 	const style = VALID_STYLES.has(s.style) ? s.style : "hints";
 	const parts: string[] = [];
 
@@ -143,9 +215,12 @@ export function formatVoiceBar(state?: { style: VoiceBarStyle; stt?: SttBarState
 }
 
 function renderVoiceBar(ctx: StatusHostContext | null): void {
-	if (!ctx?.hasUI) return;
+	const store = getStore();
+	if (ctx?.hasUI) store.lastCtx = ctx;
+	const target = ctx?.hasUI ? ctx : store.lastCtx;
+	if (!target?.hasUI) return;
 	try {
-		ctx.ui.setStatus(VOICE_BAR_STATUS_KEY, formatVoiceBar(getStore()));
+		target.ui.setStatus(VOICE_BAR_STATUS_KEY, formatVoiceBar(store, store.spinnerTick ?? 0));
 	} catch {
 		// Ignore status updates if TUI is tearing down.
 	}
@@ -170,4 +245,72 @@ export function setSttBarState(ctx: StatusHostContext | null, stt: SttBarState |
 export function setTtsBarState(ctx: StatusHostContext | null, tts: TtsBarState | undefined): void {
 	getStore().tts = tts;
 	renderVoiceBar(ctx);
+}
+
+export function setNeedsSetup(ctx: StatusHostContext | null, needs: boolean): void {
+	getStore().needsSetup = needs;
+	renderVoiceBar(ctx);
+}
+
+export function setSetupBar(
+	ctx: StatusHostContext | null,
+	update: { step?: number; totalSteps?: number; percent?: number; detail: string },
+): void {
+	const store = getStore();
+	if (ctx?.hasUI) store.lastCtx = ctx;
+	const startedAt = store.setup?.active ? store.setup.startedAt : Date.now();
+	store.setup = {
+		active: true,
+		step: update.step ?? store.setup?.step,
+		totalSteps: update.totalSteps ?? store.setup?.totalSteps,
+		percent: update.percent,
+		detail: update.detail,
+		startedAt,
+	};
+	if (!store.spinnerTimer) {
+		store.spinnerTick = store.spinnerTick ?? 0;
+		store.spinnerTimer = setInterval(() => {
+			const s = getStore();
+			if (!s.setup?.active) {
+				if (s.spinnerTimer) {
+					clearInterval(s.spinnerTimer);
+					s.spinnerTimer = null;
+				}
+				return;
+			}
+			s.spinnerTick = (s.spinnerTick ?? 0) + 1;
+			renderVoiceBar(s.lastCtx ?? null);
+		}, 250);
+		(store.spinnerTimer as { unref?: () => void }).unref?.();
+	}
+	renderVoiceBar(ctx);
+}
+
+export function clearSetupBar(ctx: StatusHostContext | null): void {
+	const store = getStore();
+	store.setup = undefined;
+	if (store.spinnerTimer) {
+		clearInterval(store.spinnerTimer);
+		store.spinnerTimer = null;
+	}
+	renderVoiceBar(ctx);
+}
+
+export function registerSetupCompleteHook(fn: () => void): void {
+	const hooks = getHooks();
+	if (!hooks.onSetupComplete) hooks.onSetupComplete = [];
+	if (!hooks.onSetupComplete.includes(fn)) {
+		hooks.onSetupComplete.push(fn);
+	}
+}
+
+export function notifySetupComplete(): void {
+	const hooks = getHooks();
+	for (const fn of hooks.onSetupComplete ?? []) {
+		try {
+			fn();
+		} catch {
+			// Ignore individual hook errors.
+		}
+	}
 }

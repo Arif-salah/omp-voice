@@ -379,6 +379,16 @@ class SttWorker:
     def _load_model_thread(self) -> None:
         emit({"event": "loading", "model": self.model_name})
         try:
+            shared_dir = str(Path(__file__).resolve().parent.parent / "shared")
+            if shared_dir not in sys.path:
+                sys.path.insert(0, shared_dir)
+            try:
+                from progress_hook import install_tqdm_progress_hook
+
+                install_tqdm_progress_hook(emit)
+            except Exception:
+                pass
+
             import fermion
 
             speech = fermion.load_speech(self.model_name, quiet=True)

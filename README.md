@@ -3,7 +3,7 @@
 Local CPU **Speech-to-Text** (`Phonon-2.5 English`) and **Text-to-Speech** (`Pokka 1.0 Full / Mini` with zero-shot voice cloning) plugin for [`omp`](https://github.com/can1357/oh-my-pi).
 
 - **100% local CPU** — zero GPU usage, zero API keys, zero cloud calls.
-- **Zero-config first run** — automatically creates an isolated Python 3.12+ virtualenv in `~/.omp/agent/cache/omp-voice/venv` (via `uv` if available, else `python -m venv`) and downloads models on first use.
+- **Zero-config first run with live progress bar** — run `/voice setup` inside `omp` (or `bun run setup` in a terminal) to create an isolated Python 3.12+ virtualenv in `~/.omp/agent/cache/omp-voice/venv` and download models with a live animated progress bar.
 - **Resource-friendly** — lazy-loads models only on first use and auto-unloads after 3 minutes idle.
 - **Single-line contextual status bar** — shows keycaps inline (`🎙 LCtrl+LAlt  ·  🔈 Alt+K` by default, swapping to `🔴🎙 release` / `🔊 Alt+X stop` while active). Switch between `hints`, `icons`, and `detail` styles via `/tts bar` or `/stt bar`.
 
@@ -25,6 +25,22 @@ Either:
 - **[`uv`](https://docs.astral.sh/uv/)** *(recommended — auto-downloads Python 3.12 if missing)*, or
 - **Python 3.12+** installed on your system.
 
+### First-Time Setup
+
+Open `omp` and run:
+
+```text
+/voice setup
+```
+
+It asks which TTS model you want (**Pokka Mini · 162 MB**, **Full Pokka · 497 MB**, or **skip**), installs the isolated Python environment, and downloads the models while showing a live animated progress bar in the status line:
+
+```text
+⠋ Setup [2/4] [██████░░░░░░] 48% · Downloading torch (64/132 MB) · 0:38
+```
+
+*(Prefer running setup directly in your terminal before opening `omp`? Run `node ./scripts/setup.mjs --model mini` or `node ./scripts/setup.mjs --model full` from the plugin folder.)*
+
 ## Hotkeys
 
 | Shortcut | Action |
@@ -35,6 +51,13 @@ Either:
 | **`Alt + X`** | Stop TTS playback immediately (also stops automatically when you send a new prompt). |
 
 ## Commands
+
+### Setup (`/voice`)
+
+| Command | Description |
+| :--- | :--- |
+| `/voice setup [mini \| full \| none]` | Guided first-time setup with live animated progress bar |
+| `/voice status` | Combined STT/TTS status and shortcuts |
 
 ### STT (`/stt`)
 

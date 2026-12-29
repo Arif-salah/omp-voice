@@ -126,6 +126,16 @@ class PokkaTtsWorker:
     def _load_thread(self) -> None:
         emit({"event": "loading", "variant": self.variant, "modelDir": str(self.model_dir)})
         try:
+            shared_dir = str(Path(__file__).resolve().parent.parent / "shared")
+            if shared_dir not in sys.path:
+                sys.path.insert(0, shared_dir)
+            try:
+                from progress_hook import install_tqdm_progress_hook
+
+                install_tqdm_progress_hook(emit)
+            except Exception:
+                pass
+
             t0 = time.perf_counter()
             if self.model_dir.is_dir():
                 os.environ["HF_HUB_OFFLINE"] = "1"
@@ -135,7 +145,6 @@ class PokkaTtsWorker:
                 tts = PokkaTTS.from_pretrained("bgub/pokka", variant=self.variant, backend="cpu")
             self.load_seconds = round(time.perf_counter() - t0, 2)
             self.tts = tts
-            self.model_ready.set()
             emit(
                 {
                     "event": "ready",
@@ -147,10 +156,13 @@ class PokkaTtsWorker:
                     "customPresets": collect_custom_presets(self.voices_dir),
                 }
             )
-        except Exception as exc:
+        except KeyboardInterrupt:
+            raise
+        except BaseException as exc:
             self.model_error = f"{type(exc).__name__}: {exc}"
-            self.model_ready.set()
             emit({"event": "error", "message": f"Failed to load Pokka ({self.variant}): {self.model_error}"})
+        finally:
+            self.model_ready.set()
 
     def _list_voices_payload(self) -> list[dict[str, Any]]:
         if self.tts is None:

@@ -15,8 +15,12 @@
     "pokka",
     "voice-cloning"
   ],
+  "scripts": {
+    "setup": "node ./scripts/setup.mjs"
+  },
   "files": [
     "extensions",
+    "scripts",
     "README.md",
     "LICENSE"
   ],
