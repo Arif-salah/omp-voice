@@ -501,7 +501,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 			body = {
 				...payload,
 				stream: false,
-				max_output_tokens: 700,
+				max_output_tokens: 2100,
 				input: [
 					...(payload.input as unknown[]),
 					{ role: "assistant", content: reply },
@@ -513,7 +513,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 			body = {
 				...payload,
 				stream: false,
-				max_tokens: 700,
+				max_tokens: 2100,
 				messages: [
 					...(payload.messages as unknown[]),
 					{ role: "assistant", content: reply },
@@ -523,7 +523,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 		}
 
 		const ac = new AbortController();
-		const timer = setTimeout(() => ac.abort(), 10000);
+		const timer = setTimeout(() => ac.abort(), 20000);
 		try {
 			const res = await fetch(url, {
 				method: "POST",
@@ -571,7 +571,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 			body = {
 				model: model.id,
 				stream: false,
-				max_output_tokens: 90,
+				max_output_tokens: 270,
 				reasoning: { effort: "none" },
 				cache_prompt: false,
 				input: [
@@ -585,7 +585,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 			body = {
 				model: model.id,
 				stream: false,
-				max_tokens: 90,
+				max_tokens: 270,
 				cache_prompt: false,
 				chat_template_kwargs: { enable_thinking: false },
 				messages: [
@@ -597,7 +597,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 		}
 
 		const ac = new AbortController();
-		const timer = setTimeout(() => ac.abort(), 6000);
+		const timer = setTimeout(() => ac.abort(), 12000);
 		try {
 			const res = await fetch(url, {
 				method: "POST",
