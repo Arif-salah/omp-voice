@@ -97,6 +97,8 @@ if IS_WINDOWS:
     user32.PostThreadMessageW.restype = wintypes.BOOL
     user32.GetForegroundWindow.argtypes = []
     user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.IsWindow.argtypes = [wintypes.HWND]
+    user32.IsWindow.restype = wintypes.BOOL
     user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user32.GetWindowThreadProcessId.restype = wintypes.DWORD
 
@@ -185,15 +187,25 @@ def collect_ancestor_pids(start_pids: list[int]) -> tuple[set[int], list[str]]:
     return ancestors, chain_desc
 
 
-def get_foreground_pid() -> int:
+def get_foreground_window_info() -> tuple[int, int]:
     if not IS_WINDOWS:
-        return 0
+        return 0, 0
     hwnd = user32.GetForegroundWindow()
     if not hwnd:
-        return 0
+        return 0, 0
     pid = wintypes.DWORD(0)
     user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-    return int(pid.value)
+    return int(hwnd), int(pid.value)
+
+
+def get_foreground_pid() -> int:
+    return get_foreground_window_info()[1]
+
+
+def _is_pid_alive(pid: int) -> bool:
+    if not IS_WINDOWS or pid <= 0:
+        return False
+    return pid in snapshot_processes()
 
 
 def decode_audio_16k_mono(audio_path: str) -> np.ndarray:
@@ -336,7 +348,18 @@ class SttWorker:
         if parent_pid > 0:
             start_pids.insert(0, parent_pid)
         self.ancestor_pids, self.ancestor_chain = collect_ancestor_pids(start_pids)
-        self.tab_focused = True
+        self._focus_claim_path: Path = CACHE_DIR / "focused-session.json"
+        self.owner_hwnd: int = 0
+        if IS_WINDOWS:
+            fg_hwnd, fg_pid = get_foreground_window_info()
+            if fg_hwnd and fg_pid in self.ancestor_pids:
+                self.owner_hwnd = fg_hwnd
+                self.tab_focused = True
+                self._claim_focus(fg_hwnd)
+            else:
+                self.tab_focused = False
+        else:
+            self.tab_focused = True
 
         self.recorder = AudioRecorder()
         self.speech: Any = None
@@ -363,15 +386,74 @@ class SttWorker:
         self._combo_during_hold = False
         self._toggle_press_valid = False
 
+    def _claim_focus(self, hwnd: int) -> None:
+        if not IS_WINDOWS or hwnd <= 0:
+            return
+        tmp: Path | None = None
+        try:
+            self._focus_claim_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._focus_claim_path.with_suffix(f".tmp.{os.getpid()}")
+            tmp.write_text(
+                json.dumps({"pid": os.getpid(), "hwnd": int(hwnd), "ts": time.time()}) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, self._focus_claim_path)
+            tmp = None
+        except Exception:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+    def _release_focus_claim(self) -> None:
+        try:
+            if self._focus_claim_path.is_file():
+                meta = json.loads(self._focus_claim_path.read_text(encoding="utf-8"))
+                if int(meta.get("pid", -1)) == os.getpid():
+                    self._focus_claim_path.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _other_worker_claims_hwnd(self, hwnd: int) -> bool:
+        try:
+            if not self._focus_claim_path.is_file():
+                return False
+            meta = json.loads(self._focus_claim_path.read_text(encoding="utf-8"))
+            claim_pid = int(meta.get("pid", -1))
+            claim_hwnd = int(meta.get("hwnd", 0))
+            if claim_hwnd != hwnd or claim_pid == os.getpid():
+                return False
+            return _is_pid_alive(claim_pid)
+        except Exception:
+            return False
+
     def is_terminal_focused(self) -> bool:
         if not IS_WINDOWS or not self.focus_only:
             return True
+        fg_hwnd, fg_pid = get_foreground_window_info()
+        if not fg_hwnd or fg_pid not in self.ancestor_pids:
+            return False
+        # Per-window isolation: separate Windows Terminal windows share one PID,
+        # so compare the exact top-level HWND we belong to.
+        if self.owner_hwnd:
+            if user32.IsWindow(self.owner_hwnd):
+                if fg_hwnd != self.owner_hwnd:
+                    return False
+            else:
+                self.owner_hwnd = 0
+        # Per-tab isolation: separate tabs inside the same Windows Terminal window
+        # share both PID and HWND, so gate on DECSET 1004 focus events + claim file.
         if not self.tab_focused:
+            if self.owner_hwnd and fg_hwnd == self.owner_hwnd and not self._other_worker_claims_hwnd(fg_hwnd):
+                self.tab_focused = True
+            else:
+                return False
+        if self._other_worker_claims_hwnd(fg_hwnd):
             return False
-        fg_pid = get_foreground_pid()
-        if fg_pid == 0:
-            return False
-        return fg_pid in self.ancestor_pids
+        if not self.owner_hwnd:
+            self.owner_hwnd = fg_hwnd
+        return True
 
     def _ensure_model_loading(self) -> None:
         with self._model_lock:
@@ -575,8 +657,20 @@ class SttWorker:
         elif cmd == "set_tab_focused":
             focused = bool(msg.get("focused", True))
             self.tab_focused = focused
+            if focused and IS_WINDOWS:
+                fg_hwnd, fg_pid = get_foreground_window_info()
+                if fg_hwnd and fg_pid in self.ancestor_pids:
+                    self.owner_hwnd = fg_hwnd
+                    self._claim_focus(fg_hwnd)
             if not focused and self.focus_only and self.mode == "hold" and self.recorder.recording:
                 self._cancel_recording("focus_lost")
+        elif cmd == "touch_focus":
+            self.tab_focused = True
+            if IS_WINDOWS:
+                fg_hwnd, fg_pid = get_foreground_window_info()
+                if fg_hwnd and fg_pid in self.ancestor_pids:
+                    self.owner_hwnd = fg_hwnd
+                    self._claim_focus(fg_hwnd)
         elif cmd == "set_device":
             dev = msg.get("device", None)
             self.device = None if dev is None else int(dev)
@@ -617,6 +711,7 @@ class SttWorker:
                     "lastDecodeSeconds": self.last_decode_s,
                     "lastAudioSeconds": self.last_audio_s,
                     "ancestors": self.ancestor_chain,
+                    "ownerHwnd": self.owner_hwnd,
                     "foreground": f"{fg_name}({fg_pid})",
                     "hookActive": self._hook_handle is not None,
                 }
@@ -833,6 +928,7 @@ class SttWorker:
         self.recorder.cancel()
         self._transcribe_queue.put(None)
         self._stop_ipc_server()
+        self._release_focus_claim()
         if IS_WINDOWS and self._hook_thread_id:
             user32.PostThreadMessageW(self._hook_thread_id, WM_QUIT, 0, 0)
 

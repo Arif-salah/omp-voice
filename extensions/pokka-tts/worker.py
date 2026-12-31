@@ -232,8 +232,8 @@ class PokkaTtsWorker:
             voice_spec = str(job.get("voice", "") or "").strip()
             temp = max(0.05, min(float(job.get("temp", 0.25)), 1.0))
             seed = int(job.get("seed", 470))
-            pause_seconds = max(0.0, min(float(job.get("pauseSeconds", 0.08)), 2.0))
-            split_by_sentence = bool(job.get("splitBySentence", False))
+            pause_seconds = max(0.0, min(float(job.get("pauseSeconds", 0.22)), 2.0))
+            split_by_sentence = bool(job.get("splitBySentence", True))
             en_prenorm = bool(job.get("enPrenorm", True))
             dry_run = bool(job.get("dryRun", False))
 
@@ -317,7 +317,7 @@ class PokkaTtsWorker:
                     seed=seed,
                     split_by_sentence=split_by_sentence,
                     pause_seconds=pause_seconds,
-                    paragraph_pause_seconds=min(pause_seconds + 0.12, 0.35),
+                    paragraph_pause_seconds=min(pause_seconds + 0.23, 0.65),
                 ):
                     if self._cancel_speech.is_set() or self._stop_all.is_set():
                         break
@@ -380,10 +380,10 @@ class PokkaTtsWorker:
         variety = str(item.get("variety", "") or "").strip() or None
         voice_spec = str(item.get("voice", "") or "").strip()
         en_prenorm = bool(item.get("enPrenorm", True))
-        split_by_sentence = bool(item.get("splitBySentence", False))
+        split_by_sentence = bool(item.get("splitBySentence", True))
         temp = max(0.05, min(float(item.get("temp", 0.25)), 1.0))
         seed = int(item.get("seed", 470))
-        pause_seconds = max(0.0, min(float(item.get("pauseSeconds", 0.08)), 2.0))
+        pause_seconds = max(0.0, min(float(item.get("pauseSeconds", 0.22)), 2.0))
 
         if en_prenorm and lang not in ("en", "auto"):
             try:
@@ -419,7 +419,7 @@ class PokkaTtsWorker:
                 seed=seed,
                 split_by_sentence=split_by_sentence,
                 pause_seconds=pause_seconds,
-                paragraph_pause_seconds=min(pause_seconds + 0.12, 0.35),
+                paragraph_pause_seconds=min(pause_seconds + 0.23, 0.65),
             ):
                 if self._stop_all.is_set():
                     emit({"event": "synthesize_error", "id": req_id, "message": "Worker stopped"})

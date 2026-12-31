@@ -171,12 +171,27 @@ export default function phononSttExtension(pi: ExtensionAPI): void {
 			detachTerminalInput = null;
 		}
 		if (!ctx.hasUI || typeof ctx.ui.onTerminalInput !== "function") return;
+		if (isWindows && process.stdout.isTTY) {
+			try {
+				// Ask Windows Terminal / ConPTY to emit DECSET 1004 focus in/out events (\x1b[I / \x1b[O).
+				process.stdout.write("\x1b[?1004h");
+			} catch {
+				// Optional enhancement.
+			}
+		}
+		let lastTouchAt = 0;
 		try {
 			detachTerminalInput = ctx.ui.onTerminalInput((data: string) => {
 				if (data.includes("\x1b[I")) {
 					sendCmd({ cmd: "set_tab_focused", focused: true });
 				} else if (data.includes("\x1b[O")) {
 					sendCmd({ cmd: "set_tab_focused", focused: false });
+				} else if (data.length > 0) {
+					const now = Date.now();
+					if (now - lastTouchAt >= 1000) {
+						lastTouchAt = now;
+						sendCmd({ cmd: "touch_focus" });
+					}
 				}
 			});
 		} catch {

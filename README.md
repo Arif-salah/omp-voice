@@ -93,7 +93,7 @@ It asks which TTS model you want (**Pokka Mini · 162 MB**, **Full Pokka · 497 
 | `/tts sumstyle [prefix \| standalone]` | `prefix` reuses your hot KV cache slot; `standalone` uses a tiny separate call |
 | `/tts threshold <chars>` | Character length trigger for smart summary (default: `900`) |
 | `/tts prenorm [on \| off]` | English number/unit pre-normalizer for foreign-accent modes (e.g. `lang=ja` on English text) |
-| `/tts split [on \| off]` | Toggle continuous paragraph streaming (`off`, default) vs sentence chunking (`on`) |
+| `/tts split [on \| off]` | Toggle sentence chunking (`on`, default) vs continuous paragraph streaming (`off`) |
 | `/tts mid [on \| off]` | Speak pre-tool assistant messages immediately |
 | `/tts code [on \| off]` / `/tts urls [on \| off]` | Skip fenced code blocks / URLs |
 | `/tts temp <0.05-1.0>` / `/tts pause <0.0-2.0>` / `/tts maxchars <N \| 0>` | Tune synthesis & pauses |

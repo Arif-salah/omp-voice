@@ -136,7 +136,7 @@ const DEFAULT_CONFIG: TtsConfig = {
 	enPrenorm: true,
 	skipCodeBlocks: true,
 	skipUrls: true,
-	splitBySentence: false,
+	splitBySentence: true,
 	speakIntermediate: true,
 	smartSummary: true,
 	summarizeThreshold: 900,
@@ -147,7 +147,7 @@ const DEFAULT_CONFIG: TtsConfig = {
 	idleUnloadSeconds: 180,
 	temp: 0.25,
 	seed: 470,
-	pauseSeconds: 0.08,
+	pauseSeconds: 0.22,
 	maxChars: 1200,
 };
 
