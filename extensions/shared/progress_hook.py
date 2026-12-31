@@ -30,7 +30,8 @@ def install_tqdm_progress_hook(emit_fn: Callable[[dict[str, Any]], None]) -> Non
                 return result
             cur = getattr(self, "n", 0) or 0
             unit = str(getattr(self, "unit", "") or "").lower()
-            is_bytes = unit in ("b", "iB", "ib", "byte", "bytes")
+            unit_scale = bool(getattr(self, "unit_scale", False))
+            is_bytes = unit in ("b", "ib", "byte", "bytes") or unit_scale or total >= 1_048_576
             # Ignore tiny metadata file bars (< 256 KB).
             if is_bytes and total < 262_144:
                 return result
