@@ -27,6 +27,19 @@ const REQUIRED_PACKAGES = [
 	"safetensors",
 ];
 
+// Keep Linux strictly CPU-only (avoids nvidia-cublas-cu12 ~500 MB and CUDA torch ~3 GB).
+const LINUX_CPU_DEPS = [
+	"pokka-tts",
+	"transformers>=5.0",
+	"jinja2",
+	"zstandard",
+	"sounddevice",
+	"num2words",
+	"safetensors",
+];
+
+const READY_MARKER = path.join(VENV_DIR, ".omp-voice-ready");
+
 function parseArgs(argv) {
 	let model = "mini";
 	for (let i = 0; i < argv.length; i++) {
@@ -148,11 +161,16 @@ async function main() {
 	fs.mkdirSync(path.join(CACHE_DIR, "voices"), { recursive: true });
 	fs.mkdirSync(path.join(CACHE_DIR, "hf_cache"), { recursive: true });
 
-	if (!fs.existsSync(VENV_PY)) {
+	if (!fs.existsSync(VENV_PY) || !fs.existsSync(READY_MARKER)) {
 		if (commandExists("uv")) {
-			console.log("Creating Python 3.12 venv with uv...");
-			runInherit("uv", ["venv", "--python", "3.12", VENV_DIR]);
+			if (!fs.existsSync(VENV_PY)) {
+				console.log("Creating Python 3.12 venv with uv...");
+				runInherit("uv", ["venv", "--python", "3.12", VENV_DIR]);
+			} else {
+				console.log(`Repairing incomplete venv: ${VENV_PY}`);
+			}
 			if (process.platform === "linux") {
+				console.log("Downloading PyTorch CPU (~180 MB)...");
 				runInherit("uv", [
 					"pip",
 					"install",
@@ -162,8 +180,13 @@ async function main() {
 					"https://download.pytorch.org/whl/cpu",
 					"torch>=2.5",
 				]);
+				console.log("Installing Pokka TTS & speech dependencies...");
+				runInherit("uv", ["pip", "install", "--python", VENV_PY, ...LINUX_CPU_DEPS]);
+				console.log("Installing Phonon STT (CPU-only, skipping nvidia-cublas-cu12)...");
+				runInherit("uv", ["pip", "install", "--python", VENV_PY, "--no-deps", "fermion-research"]);
+			} else {
+				runInherit("uv", ["pip", "install", "--python", VENV_PY, ...REQUIRED_PACKAGES]);
 			}
-			runInherit("uv", ["pip", "install", "--python", VENV_PY, ...REQUIRED_PACKAGES]);
 		} else {
 			const py = findPython312();
 			if (!py) {
@@ -173,9 +196,14 @@ async function main() {
 						: "curl -LsSf https://astral.sh/uv/install.sh | sh";
 				throw new Error(`Neither 'uv' nor Python 3.12+ found. Install uv (${hint}) and retry.`);
 			}
-			console.log("Creating Python venv...");
-			runInherit(py.cmd, [...py.args, "-m", "venv", VENV_DIR]);
+			if (!fs.existsSync(VENV_PY)) {
+				console.log("Creating Python venv...");
+				runInherit(py.cmd, [...py.args, "-m", "venv", VENV_DIR]);
+			} else {
+				console.log(`Repairing incomplete venv: ${VENV_PY}`);
+			}
 			if (process.platform === "linux") {
+				console.log("Downloading PyTorch CPU (~180 MB)...");
 				runInherit(VENV_PY, [
 					"-m",
 					"pip",
@@ -184,9 +212,15 @@ async function main() {
 					"https://download.pytorch.org/whl/cpu",
 					"torch>=2.5",
 				]);
+				console.log("Installing Pokka TTS & speech dependencies...");
+				runInherit(VENV_PY, ["-m", "pip", "install", "--upgrade", ...LINUX_CPU_DEPS]);
+				console.log("Installing Phonon STT (CPU-only, skipping nvidia-cublas-cu12)...");
+				runInherit(VENV_PY, ["-m", "pip", "install", "--no-deps", "fermion-research"]);
+			} else {
+				runInherit(VENV_PY, ["-m", "pip", "install", "--upgrade", ...REQUIRED_PACKAGES]);
 			}
-			runInherit(VENV_PY, ["-m", "pip", "install", "--upgrade", ...REQUIRED_PACKAGES]);
 		}
+		fs.writeFileSync(READY_MARKER, new Date().toISOString() + "\n", "utf8");
 	} else {
 		console.log(`Using existing venv: ${VENV_PY}`);
 	}

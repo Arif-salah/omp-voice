@@ -23,6 +23,20 @@ const REQUIRED_PACKAGES = [
 	"safetensors",
 ];
 
+// On Linux, fermion-research unconditionally pulls nvidia-cublas-cu12 (~500 MB)
+// and resolving fermion-research[speech] from PyPI can upgrade torch+cpu to CUDA torch (~3 GB).
+// Installing CPU torch from the PyTorch CPU index, then pure-CPU deps, then fermion-research --no-deps
+// keeps Linux 100% CPU-only (~280 MB total).
+const LINUX_CPU_DEPS = [
+	"pokka-tts",
+	"transformers>=5.0",
+	"jinja2",
+	"zstandard",
+	"sounddevice",
+	"num2words",
+	"safetensors",
+];
+
 export function getCacheDir(): string {
 	const override = process.env.OMP_VOICE_CACHE_DIR?.trim();
 	if (override) return override;
@@ -38,6 +52,31 @@ export function getVenvPythonPath(): string {
 	return process.platform === "win32"
 		? path.join(venvDir, "Scripts", "python.exe")
 		: path.join(venvDir, "bin", "python");
+}
+
+export function getVenvReadyMarkerPath(): string {
+	return path.join(getVenvDir(), ".omp-voice-ready");
+}
+
+function hasManagedPackages(venvDir: string): boolean {
+	try {
+		if (process.platform === "win32") {
+			const sp = path.join(venvDir, "Lib", "site-packages");
+			return fs.existsSync(path.join(sp, "pokka")) && fs.existsSync(path.join(sp, "torch"));
+		}
+		const libDir = path.join(venvDir, "lib");
+		if (!fs.existsSync(libDir)) return false;
+		for (const entry of fs.readdirSync(libDir)) {
+			if (!entry.startsWith("python")) continue;
+			const sp = path.join(libDir, entry, "site-packages");
+			if (fs.existsSync(path.join(sp, "pokka")) && fs.existsSync(path.join(sp, "torch"))) {
+				return true;
+			}
+		}
+	} catch {
+		// Treat unreadable venv as incomplete.
+	}
+	return false;
 }
 
 export function getModelsDir(): string {
@@ -78,7 +117,11 @@ export function resolveExistingPython(customPythonPath?: string): string | null 
 	if (cfgPy && fs.existsSync(cfgPy)) return cfgPy;
 
 	const venvPy = getVenvPythonPath();
-	if (fs.existsSync(venvPy)) return venvPy;
+	if (fs.existsSync(venvPy)) {
+		if (fs.existsSync(getVenvReadyMarkerPath()) || hasManagedPackages(getVenvDir())) {
+			return venvPy;
+		}
+	}
 
 	return null;
 }
@@ -163,8 +206,8 @@ function createInstallerLineParser(
 		if (!line) return;
 		const now = Date.now();
 
-		// pip / uv progress: "64.0/132.2 MB"
-		const fracMatch = line.match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*(kB|MB|GB)/i);
+		// pip / uv progress: "64.0/132.2 MB" or "64.0/132.2 MiB"
+		const fracMatch = line.match(/(\d+(?:\.\d+)?)\s*\/\s*(\d+(?:\.\d+)?)\s*(ki?B|Mi?B|Gi?B)/i);
 		if (fracMatch) {
 			const cur = Number.parseFloat(fracMatch[1]);
 			const tot = Number.parseFloat(fracMatch[2]);
@@ -182,10 +225,10 @@ function createInstallerLineParser(
 			return;
 		}
 
-		// pip: "Downloading torch-2.16.0-...whl (132.2 MB)"
+		// pip / uv: "Downloading torch-2.16.0-...whl (132.2 MB)" or "Downloading fermion-research (38.7MiB)"
 		const pipDlMatch = line.match(/^Downloading\s+([^\s]+?)(?:-\d[^\s]*)?(?:\.whl|\.tar\.gz)?(?:\s+\(([^)]+)\))?$/i);
 		if (pipDlMatch) {
-			currentPkg = pipDlMatch[1].replace(/\.whl$/i, "").split("-")[0];
+			currentPkg = pipDlMatch[1].replace(/\.(?:whl|tar\.gz)$/i, "");
 			const size = pipDlMatch[2] ? ` (${pipDlMatch[2]})` : "";
 			lastEmit = now;
 			onProgress({ step, totalSteps, detail: `Downloading ${currentPkg}${size}` });
@@ -266,17 +309,29 @@ async function bootstrapVenv(
 	const venvPy = getVenvPythonPath();
 	const onLine = createInstallerLineParser(onProgress, 2, totalSteps);
 
+	const writeReadyMarker = (): void => {
+		try {
+			fs.writeFileSync(getVenvReadyMarkerPath(), new Date().toISOString() + "\n", "utf8");
+		} catch {
+			// Non-fatal; package presence fallback still detects completion.
+		}
+	};
+
 	// 1. Prefer `uv` if available (fast + auto-downloads Python 3.12 if missing).
 	if (await hasCommand("uv", ["--version"])) {
-		onProgress({ step: 1, totalSteps, detail: "Creating Python 3.12 venv with uv..." });
-		const mk = await runCommand("uv", ["venv", "--python", "3.12", venvDir], undefined, (line) => {
-			onLine(line);
-		});
-		if (mk.code !== 0) {
-			throw new Error(`uv venv failed: ${(mk.stderr || mk.stdout).trim()}`);
+		if (!fs.existsSync(venvPy)) {
+			onProgress({ step: 1, totalSteps, detail: "Creating Python 3.12 venv with uv..." });
+			const mk = await runCommand("uv", ["venv", "--python", "3.12", venvDir], undefined, (line) => {
+				onLine(line);
+			});
+			if (mk.code !== 0) {
+				throw new Error(`uv venv failed: ${(mk.stderr || mk.stdout).trim()}`);
+			}
+		} else {
+			onProgress({ step: 1, totalSteps, detail: "Reusing existing Python venv..." });
 		}
-		onProgress({ step: 2, totalSteps, detail: "Installing Phonon STT & Pokka TTS packages..." });
 		if (process.platform === "linux") {
+			onProgress({ step: 2, totalSteps, detail: "Downloading PyTorch CPU (~180 MB)..." });
 			const torchInst = await runCommand(
 				"uv",
 				[
@@ -294,11 +349,29 @@ async function bootstrapVenv(
 			if (torchInst.code !== 0) {
 				throw new Error(`uv pip install torch (cpu) failed: ${(torchInst.stderr || torchInst.stdout).trim()}`);
 			}
+			onProgress({ step: 2, totalSteps, detail: "Installing Pokka TTS & speech deps..." });
+			const depsInst = await runCommand("uv", ["pip", "install", "--python", venvPy, ...LINUX_CPU_DEPS], undefined, onLine);
+			if (depsInst.code !== 0) {
+				throw new Error(`uv pip install deps failed: ${(depsInst.stderr || depsInst.stdout).trim()}`);
+			}
+			onProgress({ step: 2, totalSteps, detail: "Installing Phonon STT (39 MB)..." });
+			const fermionInst = await runCommand(
+				"uv",
+				["pip", "install", "--python", venvPy, "--no-deps", "fermion-research"],
+				undefined,
+				onLine,
+			);
+			if (fermionInst.code !== 0) {
+				throw new Error(`uv pip install fermion-research failed: ${(fermionInst.stderr || fermionInst.stdout).trim()}`);
+			}
+		} else {
+			onProgress({ step: 2, totalSteps, detail: "Installing Phonon STT & Pokka TTS packages..." });
+			const inst = await runCommand("uv", ["pip", "install", "--python", venvPy, ...REQUIRED_PACKAGES], undefined, onLine);
+			if (inst.code !== 0) {
+				throw new Error(`uv pip install failed: ${(inst.stderr || inst.stdout).trim()}`);
+			}
 		}
-		const inst = await runCommand("uv", ["pip", "install", "--python", venvPy, ...REQUIRED_PACKAGES], undefined, onLine);
-		if (inst.code !== 0) {
-			throw new Error(`uv pip install failed: ${(inst.stderr || inst.stdout).trim()}`);
-		}
+		writeReadyMarker();
 		return venvPy;
 	}
 
@@ -314,13 +387,17 @@ async function bootstrapVenv(
 		);
 	}
 
-	onProgress({ step: 1, totalSteps, detail: "Creating isolated Python venv..." });
-	const mk = await runCommand(py.cmd, [...py.prefixArgs, "-m", "venv", venvDir]);
-	if (mk.code !== 0) {
-		throw new Error(`python -m venv failed: ${(mk.stderr || mk.stdout).trim()}`);
+	if (!fs.existsSync(venvPy)) {
+		onProgress({ step: 1, totalSteps, detail: "Creating isolated Python venv..." });
+		const mk = await runCommand(py.cmd, [...py.prefixArgs, "-m", "venv", venvDir]);
+		if (mk.code !== 0) {
+			throw new Error(`python -m venv failed: ${(mk.stderr || mk.stdout).trim()}`);
+		}
+	} else {
+		onProgress({ step: 1, totalSteps, detail: "Reusing existing Python venv..." });
 	}
-	onProgress({ step: 2, totalSteps, detail: "Installing Phonon STT & Pokka TTS packages..." });
 	if (process.platform === "linux") {
+		onProgress({ step: 2, totalSteps, detail: "Downloading PyTorch CPU (~180 MB)..." });
 		const torchInst = await runCommand(
 			venvPy,
 			[
@@ -337,11 +414,29 @@ async function bootstrapVenv(
 		if (torchInst.code !== 0) {
 			throw new Error(`pip install torch (cpu) failed: ${(torchInst.stderr || torchInst.stdout).trim()}`);
 		}
+		onProgress({ step: 2, totalSteps, detail: "Installing Pokka TTS & speech deps..." });
+		const depsInst = await runCommand(venvPy, ["-m", "pip", "install", "--upgrade", ...LINUX_CPU_DEPS], undefined, onLine);
+		if (depsInst.code !== 0) {
+			throw new Error(`pip install deps failed: ${(depsInst.stderr || depsInst.stdout).trim()}`);
+		}
+		onProgress({ step: 2, totalSteps, detail: "Installing Phonon STT (39 MB)..." });
+		const fermionInst = await runCommand(
+			venvPy,
+			["-m", "pip", "install", "--no-deps", "fermion-research"],
+			undefined,
+			onLine,
+		);
+		if (fermionInst.code !== 0) {
+			throw new Error(`pip install fermion-research failed: ${(fermionInst.stderr || fermionInst.stdout).trim()}`);
+		}
+	} else {
+		onProgress({ step: 2, totalSteps, detail: "Installing Phonon STT & Pokka TTS packages..." });
+		const inst = await runCommand(venvPy, ["-m", "pip", "install", "--upgrade", ...REQUIRED_PACKAGES], undefined, onLine);
+		if (inst.code !== 0) {
+			throw new Error(`pip install failed: ${(inst.stderr || inst.stdout).trim()}`);
+		}
 	}
-	const inst = await runCommand(venvPy, ["-m", "pip", "install", "--upgrade", ...REQUIRED_PACKAGES], undefined, onLine);
-	if (inst.code !== 0) {
-		throw new Error(`pip install failed: ${(inst.stderr || inst.stdout).trim()}`);
-	}
+	writeReadyMarker();
 	return venvPy;
 }
 
