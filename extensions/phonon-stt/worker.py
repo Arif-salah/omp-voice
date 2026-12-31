@@ -30,7 +30,10 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import numpy as np
 from scipy.signal import resample_poly
-import sounddevice as sd
+try:
+    import sounddevice as sd
+except BaseException:
+    sd = None  # Optional: unavailable on headless Linux without libportaudio2
 import soundfile as sf
 
 SAMPLE_RATE = 16_000
@@ -219,6 +222,8 @@ def decode_audio_16k_mono(audio_path: str) -> np.ndarray:
 
 
 def list_input_devices() -> list[dict[str, Any]]:
+    if sd is None:
+        return []
     devices = sd.query_devices()
     default_in = sd.default.device[0] if isinstance(sd.default.device, (list, tuple)) else sd.default.device
     out: list[dict[str, Any]] = []
@@ -245,13 +250,18 @@ def list_input_devices() -> list[dict[str, Any]]:
 class AudioRecorder:
     def __init__(self) -> None:
         self._lock = threading.Lock()
-        self._stream: sd.InputStream | None = None
+        self._stream: Any = None
         self._chunks: list[np.ndarray] = []
         self._capture_sr: int = SAMPLE_RATE
         self._started_at: float = 0.0
         self.recording: bool = False
 
     def start(self, device: int | None = None) -> None:
+        if sd is None:
+            raise RuntimeError(
+                "Local microphone unavailable (PortAudio not installed — run: sudo apt install libportaudio2). "
+                "Telegram voice transcription still works."
+            )
         with self._lock:
             if self.recording:
                 return

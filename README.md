@@ -30,6 +30,7 @@ omp plugin link /path/to/omp-voice
 Either:
 - **[`uv`](https://docs.astral.sh/uv/)** *(recommended — auto-downloads Python 3.12 if missing)*, or
 - **Python 3.12+** installed on your system.
+- *(Linux local mic/speakers only)* `libportaudio2` — **not** required on headless servers or containers using Telegram voice-to-voice only.
 
 ### First-Time Setup
 

@@ -28,7 +28,10 @@ os.environ.setdefault("HF_HOME", str(DEFAULT_CACHE_DIR / "hf_cache"))
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import numpy as np
-import sounddevice as sd
+try:
+    import sounddevice as sd
+except BaseException:
+    sd = None  # Optional: unavailable on headless Linux without libportaudio2
 import soundfile as sf
 from safetensors.numpy import save_file
 from pokka import PokkaTTS
@@ -120,7 +123,7 @@ class PokkaTtsWorker:
         self._cancel_speech = threading.Event()
         self._speak_queue: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._stream_lock = threading.Lock()
-        self._active_stream: sd.OutputStream | None = None
+        self._active_stream: Any = None
         self._speaking = False
         self._last_stats: dict[str, Any] | None = None
 
@@ -236,6 +239,15 @@ class PokkaTtsWorker:
             split_by_sentence = bool(job.get("splitBySentence", True))
             en_prenorm = bool(job.get("enPrenorm", True))
             dry_run = bool(job.get("dryRun", False))
+            if not dry_run and sd is None:
+                emit(
+                    {
+                        "event": "error",
+                        "message": "Local speaker playback unavailable (PortAudio not installed — run: sudo apt install libportaudio2). Telegram voice replies still work.",
+                    }
+                )
+                emit({"event": "done", "cancelled": True})
+                continue
 
             if en_prenorm and lang not in ("en", "auto"):
                 synth_text = prenormalize_english_for_accent(raw_text)
