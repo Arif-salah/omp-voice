@@ -1,7 +1,14 @@
 import crypto from "node:crypto";
+import dns from "node:dns";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+
+try {
+	dns.setDefaultResultOrder("ipv4first");
+} catch {
+	// Ignore on runtimes without setDefaultResultOrder.
+}
 
 const API_BASE = "https://api.telegram.org/bot";
 
