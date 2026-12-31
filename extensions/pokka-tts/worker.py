@@ -29,6 +29,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 
 import numpy as np
 import sounddevice as sd
+import soundfile as sf
 from safetensors.numpy import save_file
 from pokka import PokkaTTS
 from pokka.frontend import normalize_text as pokka_normalize_text
@@ -211,6 +212,10 @@ class PokkaTtsWorker:
             if job is None:
                 break
 
+            if job.get("cmd") == "synthesize_file":
+                self._synthesize_to_file(job)
+                continue
+
             self._cancel_speech.clear()
             self.model_ready.wait()
             if self.tts is None:
@@ -358,6 +363,92 @@ class PokkaTtsWorker:
                     play_thread.join(timeout=1.0)
                 self._speaking = False
 
+    def _synthesize_to_file(self, item: dict[str, Any]) -> None:
+        req_id = str(item.get("id", ""))
+        out_path = Path(str(item.get("outPath", "")))
+        text = str(item.get("text", "")).strip()
+        if not text or not out_path.name:
+            emit({"event": "synthesize_error", "id": req_id, "message": "Missing text or output path"})
+            return
+
+        self.model_ready.wait()
+        if self.tts is None:
+            emit({"event": "synthesize_error", "id": req_id, "message": self.model_error or "Pokka model is not loaded"})
+            return
+
+        lang = str(item.get("lang", "en") or "en").strip()
+        variety = str(item.get("variety", "") or "").strip() or None
+        voice_spec = str(item.get("voice", "") or "").strip()
+        en_prenorm = bool(item.get("enPrenorm", True))
+        split_by_sentence = bool(item.get("splitBySentence", False))
+        temp = max(0.05, min(float(item.get("temp", 0.25)), 1.0))
+        seed = int(item.get("seed", 470))
+        pause_seconds = max(0.0, min(float(item.get("pauseSeconds", 0.08)), 2.0))
+
+        if en_prenorm and lang not in ("en", "auto"):
+            try:
+                synth_text = prenormalize_english_for_accent(text)
+            except Exception:
+                synth_text = text
+        else:
+            synth_text = re.sub(r"\s*[—–]\s*", ", ", text)
+            synth_text = re.sub(r"(?<![.!?:\n])\n(?!\n)", " ", synth_text)
+            synth_text = re.sub(r"[ \t]{2,}", " ", synth_text).strip()
+
+        voice_arg: Any = None
+        if voice_spec.startswith("custom:"):
+            p = Path(voice_spec[len("custom:") :])
+            if p.is_file():
+                voice_arg = str(p)
+            else:
+                emit({"event": "synthesize_error", "id": req_id, "message": f"Cloned voice not found: {p}"})
+                return
+        elif voice_spec:
+            voice_arg = voice_spec
+
+        sr = int(self.tts.SAMPLE_RATE)
+        t0 = time.perf_counter()
+        chunks: list[np.ndarray] = []
+        try:
+            for chunk in self.tts.stream(
+                synth_text,
+                lang=lang,
+                voice=voice_arg,
+                variety=variety,
+                temp=temp,
+                seed=seed,
+                split_by_sentence=split_by_sentence,
+                pause_seconds=pause_seconds,
+                paragraph_pause_seconds=min(pause_seconds + 0.12, 0.35),
+            ):
+                if self._stop_all.is_set():
+                    emit({"event": "synthesize_error", "id": req_id, "message": "Worker stopped"})
+                    return
+                arr = np.asarray(chunk, dtype=np.float32).reshape(-1)
+                if arr.size > 0:
+                    chunks.append(arr)
+
+            if not chunks:
+                emit({"event": "synthesize_error", "id": req_id, "message": "No audio generated"})
+                return
+
+            audio = np.concatenate(chunks).astype(np.float32, copy=False)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            sf.write(str(out_path), audio, sr, format="OGG", subtype="OPUS")
+            dur_s = round(audio.size / float(sr), 2) if sr > 0 else 0.0
+            elapsed = round(time.perf_counter() - t0, 2)
+            emit(
+                {
+                    "event": "synthesized",
+                    "id": req_id,
+                    "path": str(out_path),
+                    "durationSeconds": dur_s,
+                    "elapsedSeconds": elapsed,
+                }
+            )
+        except Exception as exc:
+            emit({"event": "synthesize_error", "id": req_id, "message": f"{type(exc).__name__}: {exc}"})
+
     def _handle_cmd(self, msg: dict[str, Any]) -> None:
         cmd = str(msg.get("cmd", ""))
         if cmd == "quit":
@@ -368,6 +459,8 @@ class PokkaTtsWorker:
         elif cmd == "speak":
             if msg.get("interrupt", True):
                 self.stop_current_speech()
+            self._speak_queue.put(msg)
+        elif cmd == "synthesize_file":
             self._speak_queue.put(msg)
         elif cmd == "list_voices":
             self.model_ready.wait()

@@ -14,6 +14,18 @@ import {
 	runModelPreload,
 } from "../shared/runtime.ts";
 import {
+	extractTelegramInboundFromMessage,
+	isTelegramChatAllowed,
+	isTelegramInstalled,
+	isTelegramTranscribeLinked,
+	linkTelegramTranscribeCommand,
+	parseTelegramInbound,
+	resolveTelegramToken,
+	sendTelegramVoiceAction,
+	sendTelegramVoiceNote,
+	type TelegramInboundTarget,
+} from "../shared/telegram.ts";
+import {
 	clearSetupBar,
 	getVoiceBarStyle,
 	notifySetupComplete,
@@ -101,6 +113,8 @@ interface TtsConfig {
 	summarizeThreshold: number;
 	summaryMode: "prefix" | "standalone";
 	readKeyMode: "full" | "summary";
+	telegramMode: "off" | "voice" | "always";
+	telegramMuteLocal: boolean;
 	idleUnloadSeconds: number;
 	temp: number;
 	seed: number;
@@ -110,6 +124,7 @@ interface TtsConfig {
 
 const EXT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const WORKER_PATH = path.join(EXT_DIR, "worker.py");
+const STT_TRANSCRIBE_CLI = path.resolve(EXT_DIR, "..", "phonon-stt", "transcribe-cli.py");
 const CONFIG_PATH = getTtsConfigPath();
 
 const DEFAULT_CONFIG: TtsConfig = {
@@ -127,6 +142,8 @@ const DEFAULT_CONFIG: TtsConfig = {
 	summarizeThreshold: 900,
 	summaryMode: "prefix",
 	readKeyMode: "full",
+	telegramMode: "voice",
+	telegramMuteLocal: true,
 	idleUnloadSeconds: 180,
 	temp: 0.25,
 	seed: 470,
@@ -216,6 +233,12 @@ function loadConfig(): TtsConfig {
 					: DEFAULT_CONFIG.summarizeThreshold,
 			summaryMode: p.summaryMode === "standalone" ? "standalone" : "prefix",
 			readKeyMode: p.readKeyMode === "summary" ? "summary" : "full",
+			telegramMode:
+				p.telegramMode === "off" || p.telegramMode === "always" || p.telegramMode === "voice"
+					? p.telegramMode
+					: DEFAULT_CONFIG.telegramMode,
+			telegramMuteLocal:
+				typeof p.telegramMuteLocal === "boolean" ? p.telegramMuteLocal : DEFAULT_CONFIG.telegramMuteLocal,
 			idleUnloadSeconds:
 				typeof p.idleUnloadSeconds === "number" && p.idleUnloadSeconds >= 0
 					? p.idleUnloadSeconds
@@ -404,6 +427,24 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 	let voices: VoiceMeta[] = [];
 	let customPresets: CustomPreset[] = [];
 	let loadSeconds: number | null = null;
+	let activeTelegramTarget: TelegramInboundTarget | null = null;
+	const pendingSyntheses = new Map<
+		string,
+		{
+			resolve: (v: { path: string; durationSeconds: number }) => void;
+			reject: (err: Error) => void;
+			timer: ReturnType<typeof setTimeout>;
+		}
+	>();
+	let synthSeq = 0;
+
+	const rejectPendingSyntheses = (reason: string): void => {
+		for (const [, p] of pendingSyntheses) {
+			clearTimeout(p.timer);
+			p.reject(new Error(reason));
+		}
+		pendingSyntheses.clear();
+	};
 
 	const shortVoiceLabel = (): string => {
 		if (config.voice.startsWith("custom:")) {
@@ -616,28 +657,101 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 		}
 	};
 
-	const speakAssistantReply = async (reply: string, ctx: ExtensionContext, forceSummary = false): Promise<void> => {
+	const prepareSpokenText = async (
+		reply: string,
+		ctx: ExtensionContext,
+		forceSummary = false,
+	): Promise<{ text: string; alreadyClean: boolean }> => {
 		if (!forceSummary && !shouldSummarizeReply(reply, config)) {
-			speakText(reply, false, false);
-			return;
+			return { text: cleanTextForSpeech(reply, config), alreadyClean: true };
 		}
 		isSummarizing = true;
 		clearIdleTimer();
 		refreshStatus();
 		let summary: string | null = null;
-		if (config.summaryMode === "prefix") {
-			summary = await summarizeWithPrefixReuse(reply, ctx);
-			if (!summary) summary = await summarizeStandalone(reply, ctx);
-		} else {
-			summary = await summarizeStandalone(reply, ctx);
+		try {
+			if (config.summaryMode === "prefix") {
+				summary = await summarizeWithPrefixReuse(reply, ctx);
+				if (!summary) summary = await summarizeStandalone(reply, ctx);
+			} else {
+				summary = await summarizeStandalone(reply, ctx);
+			}
+		} finally {
+			isSummarizing = false;
+			refreshStatus();
 		}
-		isSummarizing = false;
-		refreshStatus();
-		if (summary) {
-			speakText(summary, true, forceSummary);
-		} else {
-			const excerpt = fallbackShortExcerpt(reply, config);
-			if (excerpt) speakText(excerpt, true, forceSummary);
+		if (summary) return { text: summary.trim(), alreadyClean: true };
+		return { text: fallbackShortExcerpt(reply, config), alreadyClean: true };
+	};
+
+	const speakAssistantReply = async (reply: string, ctx: ExtensionContext, forceSummary = false): Promise<void> => {
+		const prepared = await prepareSpokenText(reply, ctx, forceSummary);
+		if (prepared.text) speakText(prepared.text, prepared.alreadyClean, forceSummary);
+	};
+
+	const synthesizeToOgg = (text: string): Promise<{ path: string; durationSeconds: number }> => {
+		const id = `tg_${Date.now()}_${++synthSeq}`;
+		const outPath = path.join(os.tmpdir(), `omp-voice-${id}.ogg`);
+		return new Promise((resolve, reject) => {
+			const timer = setTimeout(() => {
+				pendingSyntheses.delete(id);
+				reject(new Error("OGG synthesis timed out"));
+			}, 60_000);
+			pendingSyntheses.set(id, { resolve, reject, timer });
+			clearIdleTimer();
+			const ok = sendCmd(
+				{
+					cmd: "synthesize_file",
+					id,
+					outPath,
+					text,
+					lang: config.lang,
+					variety: config.variety,
+					voice: config.voice,
+					enPrenorm: config.enPrenorm,
+					splitBySentence: config.splitBySentence,
+					temp: config.temp,
+					seed: config.seed,
+					pauseSeconds: config.pauseSeconds,
+				},
+				true,
+			);
+			if (!ok) {
+				clearTimeout(timer);
+				pendingSyntheses.delete(id);
+				reject(new Error("Failed to dispatch synthesize_file command"));
+			}
+		});
+	};
+
+	const sendTelegramVoiceReply = async (
+		reply: string,
+		target: TelegramInboundTarget,
+		ctx: ExtensionContext,
+	): Promise<void> => {
+		const token = resolveTelegramToken();
+		if (!token || !isTelegramChatAllowed(target.chatId)) return;
+		let tempFile: string | null = null;
+		try {
+			void sendTelegramVoiceAction(token, target.chatId, target.threadId);
+			const prepared = await prepareSpokenText(reply, ctx, false);
+			if (!prepared.text) return;
+			const synth = await synthesizeToOgg(prepared.text);
+			tempFile = synth.path;
+			await sendTelegramVoiceNote(token, {
+				chatId: target.chatId,
+				threadId: target.threadId,
+				replyToMessageId: target.messageId,
+				filePath: synth.path,
+				durationSeconds: synth.durationSeconds,
+			});
+			scheduleIdleUnload();
+		} catch (err) {
+			notify(`Telegram voice reply failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
+		} finally {
+			if (tempFile) {
+				fs.promises.unlink(tempFile).catch(() => {});
+			}
 		}
 	};
 
@@ -672,6 +786,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 	const stopWorker = (): void => {
 		clearIdleTimer();
 		pendingCmds = [];
+		rejectPendingSyntheses("Pokka TTS worker stopped");
 		const proc = worker;
 		worker = null;
 		workerReady = false;
@@ -738,6 +853,29 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 				refreshStatus();
 				scheduleIdleUnload();
 				break;
+			case "synthesized": {
+				const id = String(msg.id ?? "");
+				const pending = pendingSyntheses.get(id);
+				if (pending) {
+					clearTimeout(pending.timer);
+					pendingSyntheses.delete(id);
+					pending.resolve({
+						path: String(msg.path ?? ""),
+						durationSeconds: typeof msg.durationSeconds === "number" ? msg.durationSeconds : 0,
+					});
+				}
+				break;
+			}
+			case "synthesize_error": {
+				const id = String(msg.id ?? "");
+				const pending = pendingSyntheses.get(id);
+				if (pending) {
+					clearTimeout(pending.timer);
+					pendingSyntheses.delete(id);
+					pending.reject(new Error(String(msg.message ?? "Synthesis failed")));
+				}
+				break;
+			}
 			case "cloned": {
 				const preset = msg.preset as CustomPreset | undefined;
 				if (preset) {
@@ -758,6 +896,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 					`EN number pre-normalizer: ${config.enPrenorm ? "ON" : "OFF"} | Skip code blocks: ${config.skipCodeBlocks ? "ON" : "OFF"} | Skip URLs: ${config.skipUrls ? "ON" : "OFF"}`,
 					`Smart voice summary: ${config.smartSummary ? `ON (>${config.summarizeThreshold} chars / tables / code)` : "OFF"} | Summary mode: ${config.summaryMode === "prefix" ? "prefix (same-slot KV)" : "standalone"} | Mid-turn: ${config.speakIntermediate ? "ON" : "OFF"}`,
 					`Read key (Alt+K): ${config.readKeyMode} | Stop key: Alt+X`,
+					`Telegram: ${config.telegramMode} | Mute PC on TG: ${config.telegramMuteLocal ? "ON" : "OFF"} | STT linked: ${isTelegramTranscribeLinked(STT_TRANSCRIBE_CLI) ? "yes" : "no"}`,
 					`Status bar: ${getVoiceBarStyle()} (/tts bar hints|icons|detail)`,
 					`Temp: ${config.temp} | Pause: ${config.pauseSeconds}s | Max chars: ${config.maxChars === 0 ? "unlimited" : config.maxChars}`,
 				];
@@ -852,6 +991,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 					worker = null;
 					workerReady = false;
 					isSpeaking = false;
+					rejectPendingSyntheses(`Pokka TTS worker exited (code ${code})`);
 					if (!shuttingDown && code !== 0) {
 						hasError = true;
 						refreshStatus();
@@ -1009,6 +1149,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 			`Toggle Smart Voice Summary (currently ${config.smartSummary ? `ON · >${config.summarizeThreshold}ch` : "OFF"})`,
 			`Toggle Summary Mode (currently ${config.summaryMode === "prefix" ? "PREFIX same-slot KV" : "STANDALONE"})`,
 			`Toggle Alt+K Read Key Mode (currently ${config.readKeyMode === "summary" ? "SUMMARY" : "FULL verbatim"})`,
+			`Telegram Voice Reply (currently ${config.telegramMode}${config.telegramMuteLocal ? " · PC muted" : ""})`,
 			`Status Bar Style (currently ${getVoiceBarStyle()})`,
 			`Speak Last Reply`,
 			`Speak Full Last Reply (no summary)`,
@@ -1093,6 +1234,14 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 					: "Alt+K now reads the full last message verbatim (including code/tables).",
 				"info",
 			);
+		} else if (choice.startsWith("Telegram Voice Reply")) {
+			const order: Array<"voice" | "always" | "off"> = ["voice", "always", "off"];
+			config.telegramMode = order[(order.indexOf(config.telegramMode) + 1) % order.length];
+			saveConfig(config);
+			notify(
+				`Telegram voice replies: ${config.telegramMode} (PC local mute: ${config.telegramMuteLocal ? "ON" : "OFF"}).`,
+				"info",
+			);
 		} else if (choice.startsWith("Status Bar Style")) {
 			await pickBarStyle(ctx);
 		} else if (choice.startsWith("Speak Full Last")) {
@@ -1142,9 +1291,18 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 		return undefined;
 	});
 
-	pi.on("before_agent_start", () => {
+	pi.on("before_agent_start", (event) => {
 		lastSpokenRaw = "";
 		if (isSpeaking) sendCmd({ cmd: "stop" });
+		const prompt =
+			event && typeof event === "object" ? (event as { prompt?: unknown }).prompt : undefined;
+		activeTelegramTarget = typeof prompt === "string" ? parseTelegramInbound(prompt) : null;
+	});
+
+	pi.on("message_start", (event) => {
+		const msg = event && typeof event === "object" ? (event as { message?: unknown }).message : undefined;
+		const found = extractTelegramInboundFromMessage(msg);
+		if (found) activeTelegramTarget = found;
 	});
 
 	pi.on("message_end", (event, ctx) => {
@@ -1158,6 +1316,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 		const text = extractAssistantMessageText(msg);
 		if (!text) return;
 		lastReplyText = text;
+		if (activeTelegramTarget && config.telegramMuteLocal) return;
 		if (config.autoSpeak && config.speakIntermediate) {
 			lastSpokenRaw = text;
 			if (stopReason === "toolUse") {
@@ -1178,11 +1337,17 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 		if (ctx.model) lastModel = ctx.model;
 		if (!ctx.hasUI) return;
 		const reply = extractLastAssistantText(event);
+		const tgTarget = activeTelegramTarget;
+		activeTelegramTarget = null;
 		if (!reply) return;
 		lastReplyText = reply;
-		if (config.autoSpeak && reply !== lastSpokenRaw) {
+		const shouldMuteLocal = Boolean(tgTarget && config.telegramMuteLocal);
+		if (config.autoSpeak && reply !== lastSpokenRaw && !shouldMuteLocal) {
 			lastSpokenRaw = reply;
 			void speakAssistantReply(reply, ctx);
+		}
+		if (tgTarget && (config.telegramMode === "always" || (config.telegramMode === "voice" && tgTarget.isVoice))) {
+			void sendTelegramVoiceReply(reply, tgTarget, ctx);
 		}
 	});
 
@@ -1285,8 +1450,13 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 			clearSetupBar(ctx);
 			notifySetupComplete();
 			refreshStatus();
+			let tgNote = "";
+			if (isTelegramInstalled() && !isTelegramTranscribeLinked(STT_TRANSCRIBE_CLI)) {
+				const linkRes = linkTelegramTranscribeCommand(pythonPath, STT_TRANSCRIBE_CLI);
+				if (linkRes.ok) tgNote = " Linked omp-telegram voice transcription.";
+			}
 			notify(
-				`omp-voice setup complete! Hold ${triggerHint} to speak, press Alt+K to read, or run /tts for controls.`,
+				`omp-voice setup complete! Hold ${triggerHint} to speak, press Alt+K to read, or run /tts for controls.${tgNote}`,
 				"info",
 			);
 		} catch (err) {
@@ -1299,8 +1469,54 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 		}
 	};
 
+	const handleTelegramCommand = async (rawArgs: string): Promise<void> => {
+		const parts = rawArgs.trim().split(/\s+/).filter(Boolean);
+		const action = (parts[0] || "status").toLowerCase();
+		const arg = (parts[1] || "").toLowerCase();
+
+		if (action === "voice" || action === "always" || action === "off") {
+			config.telegramMode = action;
+			saveConfig(config);
+			notify(`Telegram voice reply mode set to ${action.toUpperCase()}.`, "info");
+			return;
+		}
+		if (action === "mute") {
+			config.telegramMuteLocal = arg === "on" || arg === "off" ? arg === "on" : !config.telegramMuteLocal;
+			saveConfig(config);
+			notify(`Mute PC speakers on Telegram turns: ${config.telegramMuteLocal ? "ON" : "OFF"}.`, "info");
+			return;
+		}
+		if (action === "link") {
+			const pythonPath = resolveExistingPython(config.pythonPath);
+			if (!pythonPath) {
+				notify("Run /voice setup first to install the omp-voice Python runtime.", "warning");
+				return;
+			}
+			const res = linkTelegramTranscribeCommand(pythonPath, STT_TRANSCRIBE_CLI);
+			if (res.ok) {
+				notify(
+					"Linked Phonon-2.5 STT into omp-telegram (transcribeCommand updated). Voice notes you send in Telegram will now auto-transcribe and get voice replies.",
+					"info",
+				);
+			} else {
+				notify(`Could not link omp-telegram: ${res.error}`, "error");
+			}
+			return;
+		}
+
+		notify(
+			[
+				`Telegram installed: ${isTelegramInstalled() ? "yes" : "no"}`,
+				`Voice reply mode: ${config.telegramMode} (/tts telegram voice | always | off)`,
+				`Mute PC speakers on Telegram turns: ${config.telegramMuteLocal ? "ON" : "OFF"} (/tts telegram mute [on|off])`,
+				`Inbound STT linked: ${isTelegramTranscribeLinked(STT_TRANSCRIBE_CLI) ? "yes" : "no (/voice telegram link)"}`,
+			].join("\n"),
+			"info",
+		);
+	};
+
 	pi.registerCommand("voice", {
-		description: "Setup and inspect omp-voice (/voice setup [mini|full|none] | status)",
+		description: "Setup and inspect omp-voice (/voice setup [mini|full|none] | telegram [link|status|voice|always|off] | status)",
 		handler: async (rawArgs, ctx) => {
 			activeCtx = ctx;
 			const parts = rawArgs.trim().split(/\s+/).filter(Boolean);
@@ -1311,6 +1527,10 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 				await runInteractiveSetup(ctx, parts[1]);
 				return;
 			}
+			if (sub === "telegram") {
+				await handleTelegramCommand(parts.slice(1).join(" "));
+				return;
+			}
 
 			const triggerHint = process.platform === "win32" ? "LCtrl+LAlt" : "Alt+V";
 			notify(
@@ -1318,6 +1538,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 					`omp-voice: ${hasVenv ? "ready" : "setup needed (run /voice setup)"}`,
 					`STT: Phonon-2.5 English (${triggerHint})`,
 					`TTS: ${variantLabel(config.variant)} · ${config.lang} · ${shortVoiceLabel()} (Alt+K read, Alt+X stop)`,
+					`Telegram: ${config.telegramMode} · mute PC: ${config.telegramMuteLocal ? "ON" : "OFF"} · STT linked: ${isTelegramTranscribeLinked(STT_TRANSCRIBE_CLI) ? "yes" : "no"}`,
 					`Status bar: ${getVoiceBarStyle()} (/tts bar hints|icons|detail)`,
 				].join("\n"),
 				"info",
@@ -1616,6 +1837,10 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 				notify(`Status bar style set to ${arg}.`, "info");
 				return;
 			}
+			if (sub === "telegram" || sub === "tg") {
+				await handleTelegramCommand(rest);
+				return;
+			}
 			if (sub === "status") {
 				if (!worker || !sendCmd({ cmd: "status" })) {
 					notify(
@@ -1625,6 +1850,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 							`Language: ${config.lang}${config.variety ? ` (${config.variety})` : ""} | Voice: ${shortVoiceLabel()}`,
 							`Smart summary: ${config.smartSummary ? `ON (>${config.summarizeThreshold}ch)` : "OFF"} | Summary mode: ${config.summaryMode === "prefix" ? "prefix (same-slot KV)" : "standalone"} | Mid-turn: ${config.speakIntermediate ? "ON" : "OFF"}`,
 							`Shortcuts: Alt+K (read last: ${config.readKeyMode}) | Alt+X (stop)`,
+							`Telegram: ${config.telegramMode} | Mute PC on TG: ${config.telegramMuteLocal ? "ON" : "OFF"} | STT linked: ${isTelegramTranscribeLinked(STT_TRANSCRIBE_CLI) ? "yes" : "no"}`,
 							`Status bar: ${getVoiceBarStyle()} (/tts bar hints|icons|detail)`,
 						].join("\n"),
 						"info",
@@ -1653,6 +1879,7 @@ export default function pokkaTtsExtension(pi: ExtensionAPI): void {
 					"  /tts summary [on|off] | sumstyle [prefix|standalone] | threshold <N>",
 					"  /tts keymode [full|summary] | prenorm | code | urls | split | mid",
 					"  /tts bar [hints|icons|detail] — Single-line status bar style",
+					"  /tts telegram [voice|always|off|mute|link|status]",
 					"  /tts temp | pause | maxchars | idle | unload | status | restart",
 				].join("\n"),
 				"info",

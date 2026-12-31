@@ -57,6 +57,7 @@ It asks which TTS model you want (**Pokka Mini · 162 MB**, **Full Pokka · 497 
 | Command | Description |
 | :--- | :--- |
 | `/voice setup [mini \| full \| none]` | Guided first-time setup with live animated progress bar |
+| `/voice telegram [link \| status \| voice \| always \| off]` | Link/configure `omp-telegram` voice-to-voice |
 | `/voice status` | Combined STT/TTS status and shortcuts |
 
 ### STT (`/stt`)
@@ -87,6 +88,7 @@ It asks which TTS model you want (**Pokka Mini · 162 MB**, **Full Pokka · 497 
 | `/tts say <text>` | Speak arbitrary text |
 | `/tts keymode [full \| summary]` | Set what `Alt+K` does |
 | `/tts bar [hints \| icons \| detail]` | Switch the single-line status bar style (`hints` default, `icons`, or `detail`) |
+| `/tts telegram [voice \| always \| off \| mute \| link \| status]` | Configure `omp-telegram` voice replies & local speaker mute |
 | `/tts summary [on \| off]` | Toggle smart voice summarization for long/table/code replies |
 | `/tts sumstyle [prefix \| standalone]` | `prefix` reuses your hot KV cache slot; `standalone` uses a tiny separate call |
 | `/tts threshold <chars>` | Character length trigger for smart summary (default: `900`) |
@@ -96,6 +98,16 @@ It asks which TTS model you want (**Pokka Mini · 162 MB**, **Full Pokka · 497 
 | `/tts code [on \| off]` / `/tts urls [on \| off]` | Skip fenced code blocks / URLs |
 | `/tts temp <0.05-1.0>` / `/tts pause <0.0-2.0>` / `/tts maxchars <N \| 0>` | Tune synthesis & pauses |
 | `/tts idle <seconds \| 0>` / `/tts unload` / `/tts status` / `/tts restart` | Lifecycle controls |
+
+## Telegram Voice Compatibility (`omp-telegram`)
+
+If [`omp-telegram`](https://github.com/can1357/oh-my-pi) is installed, `omp-voice` automatically supports full **voice-to-voice** conversations with zero `ffmpeg` required:
+
+1. Run **`/voice telegram link`** once (also runs automatically during `/voice setup` if `omp-telegram` is detected). This safely writes `transcribeCommand` into `~/.omp/agent/telegram/access.json` without touching your pairing or allowlist.
+2. Send a voice note in Telegram → **Phonon-2.5 STT** transcribes `.oga` Opus locally (using the warm worker over localhost IPC when running, ~0.3s) → the agent thinks and replies with **both text and a Pokka TTS OGG/Opus voice bubble**.
+3. By default, PC speakers are **muted** on Telegram turns (`telegramMuteLocal: true`) and voice replies trigger only when you send a voice note (`telegramMode: "voice"`). Change anytime with `/tts telegram always | voice | off | mute`.
+
+*Other Telegram extensions can reuse `extensions/phonon-stt/transcribe-cli.py {file}` directly if they support a custom transcribe command.*
 
 ## Models & Storage
 

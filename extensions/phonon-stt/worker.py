@@ -9,11 +9,13 @@ from __future__ import annotations
 
 import argparse
 import gc
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import math
 import os
 from pathlib import Path
 import queue
+import secrets
 import sys
 import threading
 import time
@@ -29,6 +31,7 @@ os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 import numpy as np
 from scipy.signal import resample_poly
 import sounddevice as sd
+import soundfile as sf
 
 SAMPLE_RATE = 16_000
 MIN_AUDIO_SECONDS = 0.25
@@ -193,6 +196,16 @@ def get_foreground_pid() -> int:
     return int(pid.value)
 
 
+def decode_audio_16k_mono(audio_path: str) -> np.ndarray:
+    """Decode an audio file (.oga/.ogg Opus, .wav, .flac, ...) to 16 kHz mono float32."""
+    data, sr = sf.read(audio_path, dtype="float32", always_2d=True)
+    mono = data.mean(axis=1).astype(np.float32, copy=False)
+    if sr != SAMPLE_RATE and mono.size > 0:
+        g = math.gcd(int(sr), SAMPLE_RATE)
+        mono = resample_poly(mono, SAMPLE_RATE // g, int(sr) // g).astype(np.float32, copy=False)
+    return mono
+
+
 def list_input_devices() -> list[dict[str, Any]]:
     devices = sd.query_devices()
     default_in = sd.default.device[0] if isinstance(sd.default.device, (list, tuple)) else sd.default.device
@@ -342,6 +355,9 @@ class SttWorker:
         self._hook_thread_id: int = 0
         self._hook_handle: Any = None
         self._hook_proc_ref: Any = None
+        self._ipc_server: ThreadingHTTPServer | None = None
+        self._ipc_token: str = ""
+        self._ipc_path: Path = CACHE_DIR / "stt-ipc.json"
 
         self._hold_active = False
         self._combo_during_hold = False
@@ -607,26 +623,113 @@ class SttWorker:
             )
         elif cmd == "transcribe_file":
             audio_path = str(msg.get("path", ""))
-            self._ensure_model_loading()
-            self.model_ready.wait()
-            with self._model_lock:
-                speech = self.speech
-            if speech is None:
-                emit({"event": "error", "message": self.model_error or "STT model is not loaded"})
-                return
             try:
-                text, decode_s, audio_s = speech.transcribe(audio_path)
-                self._last_used_at = time.monotonic()
+                text, decode_s, audio_s = self.transcribe_audio_file(audio_path)
                 emit(
                     {
                         "event": "transcript",
-                        "text": " ".join(str(text).split()).strip(),
+                        "text": text,
                         "decodeSeconds": round(float(decode_s), 3),
                         "audioSeconds": round(float(audio_s), 2),
                     }
                 )
             except Exception as exc:
                 emit({"event": "error", "message": f"File transcription error: {type(exc).__name__}: {exc}"})
+
+    def transcribe_audio_file(self, audio_path: str) -> tuple[str, float, float]:
+        if not audio_path or not Path(audio_path).is_file():
+            raise FileNotFoundError(f"Audio file not found: {audio_path}")
+        self._ensure_model_loading()
+        self.model_ready.wait()
+        with self._model_lock:
+            speech = self.speech
+        if speech is None:
+            raise RuntimeError(self.model_error or "STT model is not loaded")
+        audio = decode_audio_16k_mono(audio_path)
+        text, decode_s, audio_s = speech.transcribe_array(audio)
+        self._last_used_at = time.monotonic()
+        cleaned = " ".join(str(text).split()).strip()
+        self.last_decode_s = round(float(decode_s), 3)
+        self.last_audio_s = round(float(audio_s), 2)
+        return cleaned, float(decode_s), float(audio_s)
+
+    def _start_ipc_server(self) -> None:
+        worker_ref = self
+        token = secrets.token_hex(16)
+        self._ipc_token = token
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                if self.path != "/transcribe":
+                    self._send_json(404, {"error": "not found"})
+                    return
+                req_token = self.headers.get("X-Token", "")
+                if not secrets.compare_digest(req_token, token):
+                    self._send_json(403, {"error": "forbidden"})
+                    return
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                    raw = self.rfile.read(min(length, 65536))
+                    data = json.loads(raw.decode("utf-8"))
+                    audio_path = str(data.get("path", "")).strip()
+                    if not audio_path:
+                        self._send_json(400, {"error": "missing path"})
+                        return
+                    text, decode_s, audio_s = worker_ref.transcribe_audio_file(audio_path)
+                    self._send_json(
+                        200,
+                        {
+                            "text": text,
+                            "decodeSeconds": round(decode_s, 3),
+                            "audioSeconds": round(audio_s, 2),
+                        },
+                    )
+                except Exception as exc:
+                    self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+
+        try:
+            server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+            server.daemon_threads = True
+            port = int(server.server_address[1])
+            self._ipc_server = server
+            self._ipc_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._ipc_path.with_suffix(f".tmp.{os.getpid()}")
+            tmp.write_text(
+                json.dumps({"port": port, "token": token, "pid": os.getpid()}) + "\n",
+                encoding="utf-8",
+            )
+            os.replace(tmp, self._ipc_path)
+            threading.Thread(target=server.serve_forever, name="phonon-ipc", daemon=True).start()
+        except Exception as exc:
+            sys.stderr.write(f"[phonon-stt] IPC server unavailable: {exc}\n")
+
+    def _stop_ipc_server(self) -> None:
+        server = self._ipc_server
+        self._ipc_server = None
+        if server is not None:
+            try:
+                threading.Thread(target=server.shutdown, daemon=True).start()
+                server.server_close()
+            except Exception:
+                pass
+        try:
+            if self._ipc_path.is_file():
+                meta = json.loads(self._ipc_path.read_text(encoding="utf-8"))
+                if int(meta.get("pid", -1)) == os.getpid():
+                    self._ipc_path.unlink(missing_ok=True)
+        except Exception:
+            pass
 
     def _controller_thread(self) -> None:
         while not self._stop_event.is_set():
@@ -729,10 +832,12 @@ class SttWorker:
         self._stop_event.set()
         self.recorder.cancel()
         self._transcribe_queue.put(None)
+        self._stop_ipc_server()
         if IS_WINDOWS and self._hook_thread_id:
             user32.PostThreadMessageW(self._hook_thread_id, WM_QUIT, 0, 0)
 
     def run(self) -> None:
+        self._start_ipc_server()
         emit({"event": "standby", "mode": self.mode, "idleUnloadSeconds": self.idle_unload_seconds})
         threads = [
             threading.Thread(target=self._transcribe_thread, name="phonon-transcribe", daemon=True),
