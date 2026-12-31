@@ -10,7 +10,13 @@ Local CPU **Speech-to-Text** (`Phonon-2.5 English`) and **Text-to-Speech** (`Pok
 ## Install
 
 ```bash
-omp plugin install github:<your-username>/omp-voice
+omp plugin install github:Arif-salah/omp-voice
+```
+
+To update an existing installation:
+
+```bash
+omp plugin install --force github:Arif-salah/omp-voice
 ```
 
 Or link a local clone for development:
